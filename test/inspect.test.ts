@@ -202,6 +202,7 @@ describe("sample summary", () => {
     const s = summarize([r]);
     const text = JSON.stringify(s.findings);
     expect(text).not.toMatch(/records/i);
+    expect(s.findings.find((f) => f.id === "ucp.hosts")!.example).toContain("on …. They");
     expect(s.findings.find((f) => f.id === "ucp.hosts")).toBeTruthy();
   });
 });
