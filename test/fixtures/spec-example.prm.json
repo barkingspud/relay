@@ -1,0 +1,1 @@
+{ "resource": "https://example.com", "authorization_servers": ["https://auth.example.com"], "scopes_supported": ["orders:read", "orders:write", "addresses", "poppy:browser-sign-in"] }

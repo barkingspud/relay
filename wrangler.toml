@@ -1,0 +1,4 @@
+name = "relay"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+# No bindings, no secrets. Relay only makes signed-out GET requests to public discovery URLs.

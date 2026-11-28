@@ -1,0 +1,78 @@
+// Shapes shared by the inspector, the API, and the page.
+
+export type Level = "pass" | "fail" | "warn" | "info";
+
+export interface Check {
+  /** Stable id, so tests and the field-note tally can refer to a rule. */
+  id: string;
+  level: Level;
+  message: string;
+  /** Section of the pinned spec (e.g. "3.1") or of an extension (e.g. "UCP 3"). */
+  ref: string;
+}
+
+export interface HttpExchange {
+  method: "GET";
+  url: string;
+  status: number | null;
+  /** Only an allowlist of response headers is kept; cookies never are. */
+  headers: Record<string, string>;
+  /** Redacted, truncated body text, for display. */
+  body?: string;
+  error?: string;
+  ms: number;
+}
+
+export interface Step {
+  title: string;
+  exchanges: HttpExchange[];
+  checks: Check[];
+  /** Advisory steps judge a document a 1.0 Personal Agent would not use anyway. */
+  advisory?: boolean;
+}
+
+export interface Channel {
+  kind: "conversation" | "api" | "web" | "tasks" | "extension";
+  type: string;
+  url?: string;
+  description?: string;
+  /** Whether a Personal Agent implementing only the pinned spec (plus listed extensions) knows this type. */
+  known: boolean;
+  note?: string;
+}
+
+export interface SignIn {
+  issuer: string | null;
+  disabled: boolean;
+  direct: boolean;
+  device: boolean;
+  par: "required" | "offered" | "no";
+  dpop: boolean;
+  scopes: string[];
+}
+
+export type Verdict =
+  | "usable" // a strict 1.0 Personal Agent can use this document
+  | "not-usable" // a document exists, but a 1.0 Personal Agent MUST NOT use it
+  | "not-found" // no poppy.json at the well-known URL
+  | "error"; // the inspector could not complete (bad input, network)
+
+export interface Report {
+  input: string;
+  host: string | null;
+  inspectedAt: string;
+  spec: { version: "1.0"; url: string };
+  verdict: Verdict;
+  headline: string;
+  declaredVersion: string | null;
+  chosenVersion: string | null;
+  organization: { name?: string; domain?: string } | null;
+  signIn: SignIn | null;
+  channels: Channel[];
+  /** What a Personal Agent can do here without signing the User in. */
+  signedOut: string[];
+  steps: Step[];
+  counts: Record<Level, number>;
+}
+
+export type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
