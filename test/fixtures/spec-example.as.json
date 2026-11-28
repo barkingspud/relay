@@ -1,0 +1,10 @@
+{
+  "issuer": "https://auth.example.com",
+  "token_endpoint": "https://auth.example.com/oauth/token",
+  "revocation_endpoint": "https://auth.example.com/oauth/revoke",
+  "authorization_endpoint": "https://auth.example.com/oauth/authorize",
+  "device_authorization_endpoint": "https://auth.example.com/oauth/device",
+  "grant_types_supported": ["refresh_token", "authorization_code", "urn:ietf:params:oauth:grant-type:device_code"],
+  "scopes_supported": ["orders:read", "orders:write", "addresses", "poppy:browser-sign-in"],
+  "protected_resources": ["https://example.com", "https://example.co.uk", "https://mcp.example.com/mcp"]
+}
