@@ -42,7 +42,7 @@ Next sprint, Relay gets its own identity as a personal agent: a client metadata 
 
 Relay is Apache-2.0 at [github.com/barkingspud/relay](https://github.com/barkingspud/relay), and the live inspector is at [relay.barkingspud.workers.dev](https://relay.barkingspud.workers.dev). It uses only the public spec and public endpoints. Try it on your own domain.
 
-*[Disclosure line for Mark to decide: role and employer, if you want to state it here.]*
+*Disclosure: I lead sales engineering at NiCE Cognigy. Relay is a personal Runout Labs project built only on the public spec and public endpoints.*
 
 ---
 
