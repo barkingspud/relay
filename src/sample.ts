@@ -87,5 +87,8 @@ function genericize(message: string, r: Report): string {
   let m = message;
   const names = [r.host, r.organization?.domain, r.organization?.name, r.signIn?.issuer].filter((x): x is string => !!x);
   for (const n of names) m = m.split(n).join("…");
+  // Also the store's own name inside other hosts, such as a platform subdomain.
+  const brand = r.host?.replace(/^www\./, "").split(".")[0];
+  if (brand && brand.length > 3) m = m.replace(new RegExp(`[a-z0-9-]*${brand}[a-z0-9.-]*`, "gi"), "…");
   return m.replace(/https:\/\/[^\s,)"`]+/g, "https://…");
 }

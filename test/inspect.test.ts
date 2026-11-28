@@ -194,3 +194,14 @@ describe("issuer discovery (3.2)", () => {
     expect(authServerMetadataUrl("https://p.example/tenant/7")).toBe("https://p.example/.well-known/oauth-authorization-server/tenant/7");
   });
 });
+
+describe("sample summary", () => {
+  it("keeps store names out of example messages", async () => {
+    const { summarize } = await import("../src/sample");
+    const r = await inspect("www.records.example", fakeNet(PLATFORM_ROUTES));
+    const s = summarize([r]);
+    const text = JSON.stringify(s.findings);
+    expect(text).not.toMatch(/records/i);
+    expect(s.findings.find((f) => f.id === "ucp.hosts")).toBeTruthy();
+  });
+});
