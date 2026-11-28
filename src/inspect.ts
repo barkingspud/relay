@@ -3,8 +3,8 @@
 // no token, and no credentials, and it never calls an endpoint that acts on anything.
 
 import { getOnce, hostBlockReason, normalizeHost, parseJsonObject } from "./net";
-import { compatible, DEVICE_GRANT, IMPLEMENTED, parseVersion, SPEC_URL, SPEC_VERSION } from "./spec";
-import type { Channel, Check, Fetcher, Level, Report, SignIn, Step } from "./types";
+import { compatible, DEVICE_GRANT, IMPLEMENTED, LEGACY, parseVersion, SPEC_URL, SPEC_VERSION } from "./spec";
+import type { Channel, Check, Fetcher, Level, Report, SignIn, Step, UcpInfo } from "./types";
 import { isHttpsUrl, servedDomain, validateDocument } from "./validate";
 
 type Json = Record<string, unknown>;
@@ -23,7 +23,17 @@ class StepBuilder {
   }
 }
 
-export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date = new Date()): Promise<Report> {
+export interface InspectOptions {
+  /** Also implement 0.4, so a 0.4-only document is usable (3.4 lets an agent implement several versions). */
+  fallback04?: boolean;
+}
+
+/** 1.0 rules that 0.4 didn't have. Under the 0.4 fallback they're reported, not failed. */
+const NEW_IN_1_0 = new Set(["agent.description"]);
+/** Failures that only block signing in through Poppy, not signed-out use. */
+const SIGN_IN_ONLY = new Set(["ucp.pkjwt", "ucp.direct"]);
+
+export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date = new Date(), opts: InspectOptions = {}): Promise<Report> {
   const report: Report = {
     input,
     host: null,
@@ -39,6 +49,9 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
     signedOut: [],
     steps: [],
     counts: { pass: 0, fail: 0, warn: 0, info: 0 },
+    fallback: false,
+    signedOutOnly: false,
+    ucp: null,
   };
   const finish = () => {
     for (const s of report.steps) for (const c of s.checks) report.counts[c.level]++;
@@ -137,6 +150,7 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
   report.declaredVersion = isStr(parsed.protocol_version) ? parsed.protocol_version : null;
   let doc: Json = parsed;
   let advisory = false;
+  const implemented = opts.fallback04 ? [IMPLEMENTED, LEGACY] : [IMPLEMENTED];
   const candidates: { version: string; url: string | null }[] = [];
   if (parseVersion(parsed.protocol_version)) candidates.push({ version: parsed.protocol_version as string, url: null });
   if (isObj(parsed.supported_versions))
@@ -144,14 +158,14 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
       if (parseVersion(v) && isHttpsUrl(u) && servedDomain(new URL(u)).toLowerCase() === servedHost.toLowerCase())
         candidates.push({ version: v, url: u });
   const usable = candidates
-    .filter((c) => compatible(parseVersion(c.version)!, IMPLEMENTED))
+    .filter((c) => implemented.some((i) => compatible(parseVersion(c.version)!, i)))
     .sort((a, b) => cmp(parseVersion(b.version)!, parseVersion(a.version)!));
   const chosen = usable[0];
   const others = isObj(parsed.supported_versions) ? Object.keys(parsed.supported_versions) : [];
   versionStep.add(
     "version.declared",
     "info",
-    `Declares protocol_version ${JSON.stringify(parsed.protocol_version ?? null)}${others.length ? `, and also serves ${others.join(", ")}` : ""}. Relay implements ${SPEC_VERSION}.`,
+    `Declares protocol_version ${JSON.stringify(parsed.protocol_version ?? null)}${others.length ? `, and also serves ${others.join(", ")}` : ""}. Relay implements ${SPEC_VERSION}${opts.fallback04 ? ", and 0.4 as a fallback" : ""}.`,
     "3.4",
   );
   if (!chosen) {
@@ -164,7 +178,15 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
     );
   } else if (!chosen.url) {
     report.chosenVersion = chosen.version;
-    versionStep.add("version.ok", "pass", `${chosen.version} is compatible with ${SPEC_VERSION}.`, "3.4");
+    if (parseVersion(chosen.version)!.major === 0) {
+      report.fallback = true;
+      versionStep.add(
+        "version.fallback",
+        "warn",
+        `Using the 0.4 fallback. An agent that implements only ${SPEC_VERSION} must not use this document, but versions are chosen from the ones an agent implements, and Relay implements 0.4 too. Checks below follow ${SPEC_VERSION}; rules that are new in ${SPEC_VERSION} are reported as gaps, not failures.`,
+        "3.4",
+      );
+    } else versionStep.add("version.ok", "pass", `${chosen.version} is compatible with ${SPEC_VERSION}.`, "3.4");
   } else {
     const alt = await getOnce(fetcher, chosen.url);
     versionStep.step.exchanges.push(alt.exchange);
@@ -189,7 +211,11 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
   const fieldStep = new StepBuilder("Check the document's fields");
   report.steps.push(fieldStep.step);
   const findings = validateDocument(doc, servedHost);
-  fieldStep.step.checks.push(...findings.checks);
+  fieldStep.step.checks.push(
+    ...findings.checks.map((c): Check =>
+      report.fallback && NEW_IN_1_0.has(c.id) && c.level === "fail" ? { ...c, level: "info", message: `${SPEC_VERSION} gap (0.4 didn't require it): ${c.message}` } : c,
+    ),
+  );
   report.organization = findings.organization;
   report.channels = findings.channels;
   const orgDomain =
@@ -206,23 +232,32 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
   // Step 6: UCP profile, when the Company says it speaks UCP.
   let ucpCapabilities: string[] = [];
   if ("ucp" in extensions || agentEntries.some((p) => p.type === "ucp")) {
-    ucpCapabilities = await checkUcp(fetcher, report, orgDomain, extensions, agentEntries, signIn, authMethods);
+    report.ucp = await checkUcp(fetcher, report, orgDomain, extensions, agentEntries, signIn, authMethods);
+    ucpCapabilities = report.ucp?.capabilities ?? [];
   }
 
   if (advisory) for (const s of report.steps.slice(2)) markAdvisory(s);
   report.signIn = signIn;
   report.signedOut = signedOutSummary(report.channels, ucpCapabilities);
 
-  const realFails = report.steps.filter((s) => !s.advisory).flatMap((s) => s.checks.filter((c) => c.level === "fail"));
+  const allFails = report.steps.filter((s) => !s.advisory).flatMap((s) => s.checks.filter((c) => c.level === "fail"));
+  const realFails = allFails.filter((c) => !SIGN_IN_ONLY.has(c.id));
+  report.signedOutOnly = !advisory && realFails.length === 0 && allFails.length > 0;
+  const via = report.fallback ? " through the 0.4 fallback" : "";
   if (advisory) {
     report.verdict = "not-usable";
     report.headline = `poppy.json declares ${report.declaredVersion ?? "no valid version"}, which a ${SPEC_VERSION} Personal Agent must not use (3.4). The rest of the trace shows what ${SPEC_VERSION} would need.`;
   } else if (realFails.length) {
     report.verdict = "not-usable";
     report.headline = `poppy.json ${report.chosenVersion} found, but ${realFails.length} check${realFails.length === 1 ? "" : "s"} fail, so a ${SPEC_VERSION} Personal Agent shouldn't rely on it yet.`;
+  } else if (report.signedOutOnly) {
+    report.verdict = "usable";
+    report.headline = `Usable signed out${via} (${report.chosenVersion}). Signing in through Poppy isn't possible yet: ${allFails.length} sign-in check${allFails.length === 1 ? "" : "s"} fail.`;
   } else {
     report.verdict = "usable";
-    report.headline = `A ${SPEC_VERSION} Personal Agent can use this document (${report.chosenVersion}).`;
+    report.headline = report.fallback
+      ? `Usable through the 0.4 fallback. An agent that implements only ${SPEC_VERSION} must not use it.`
+      : `A ${SPEC_VERSION} Personal Agent can use this document (${report.chosenVersion}).`;
   }
   return finish();
 }
@@ -398,7 +433,7 @@ async function checkUcp(
   agentEntries: Json[],
   signIn: SignIn,
   authMethods: string[] | null,
-): Promise<string[]> {
+): Promise<UcpInfo | null> {
   const step = new StepBuilder("Read the UCP profile");
   report.steps.push(step.step);
   const profileUrl = `https://${domain}/.well-known/ucp`;
@@ -409,13 +444,13 @@ async function checkUcp(
   step.step.exchanges.push(res.exchange);
   if (res.response && res.response.status >= 300 && res.response.status < 400) {
     step.add("ucp.redirect", "fail", "The UCP profile redirects. A Personal Agent must not follow it or use a profile from another host.", "UCP 3");
-    return [];
+    return null;
   }
   const body = res.response?.status === 200 ? parseJsonObject(res.text) : null;
   const ucp = body && isObj(body.ucp) ? body.ucp : null;
   if (!ucp) {
     step.add("ucp.fetch", "fail", `No usable UCP profile at ${profileUrl} (${res.exchange.error ?? `HTTP ${res.exchange.status}`}).`, "UCP 2");
-    return [];
+    return null;
   }
   step.add("ucp.ok", "pass", `UCP profile found on the same host, UCP version ${JSON.stringify(ucp.version ?? null)}.`, "UCP 3");
   const capabilities = isObj(ucp.capabilities) ? Object.keys(ucp.capabilities) : [];
@@ -434,6 +469,9 @@ async function checkUcp(
             /* ignore */
           }
   }
+  const shopping = Array.isArray(services["dev.ucp.shopping"]) ? services["dev.ucp.shopping"].filter(isObj) : [];
+  const mcpBinding = shopping.find((b) => b.transport === "mcp" && isHttpsUrl(b.endpoint));
+  const shoppingMcp = mcpBinding ? (mcpBinding.endpoint as string) : null;
   if (serviceLines.length) step.add("ucp.services", "info", `Services: ${serviceLines.join("; ")}.`, "UCP 3");
   const elsewhere = [...hosts].filter((h) => h.toLowerCase() !== domain);
   if (elsewhere.length)
@@ -450,7 +488,7 @@ async function checkUcp(
     if (!(authMethods ?? []).includes("private_key_jwt"))
       step.add("ucp.pkjwt", "fail", "With Poppy sign-in and UCP identity linking, the issuer must list `private_key_jwt` in `token_endpoint_auth_methods_supported`.", "UCP 4");
   }
-  return capabilities;
+  return { profileUrl, version: isStr(ucp.version) ? ucp.version : null, capabilities, mcpEndpoint: shoppingMcp };
 }
 
 const UCP_SIGNED_OUT: Record<string, string> = {

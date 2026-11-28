@@ -26,7 +26,7 @@ The spec already has the way through. `supported_versions` lets a company serve 
 
 Relay keeps going after the version gate and marks the rest of the trace as advisory: what each document would need if it said 1.0.
 
-Two things would change, and both are small. 1.0 requires a `description` on every entry in `agent.protocols`, so an agent can tell what the agent behind each endpoint helps with before it picks one. 0.4 didn't ask for it, so the documents don't have it. And under 1.0's UCP extension, a company that offers both Poppy sign-in and UCP account linking has to advertise `private_key_jwt` on its sign-in server, because that's how a personal agent proves who it is. Both are one-line changes for a platform, and both arrive with the version bump.
+Two things would change, and both are small. 1.0 requires a `description` on every entry in `agent.protocols`, so an agent can tell what the agent behind each endpoint helps with before it picks one. 0.4 didn't ask for it, so the documents don't have it. The other isn't new in 1.0: the UCP extension, in 0.4 as in 1.0, asks a company that offers both Poppy sign-in and UCP account linking to advertise `private_key_jwt` on its sign-in server, because that's how a personal agent proves who it is. It only matters for signing in through Poppy. Signed-out shopping works without it.
 
 The rest of discovery holds up well. My favourite part of the spec is the two-sided issuer check. The store's domain names its OAuth issuer, and the issuer's own metadata lists the store's domain back. Copy a `poppy.json` to another domain and it stops speaking for anyone. All eight passed that check in both directions.
 
