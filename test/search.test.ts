@@ -155,3 +155,20 @@ describe("toListings relevance", () => {
     expect(toListings(data, "s", "S", parseQuery("Aja CD")).map((l) => l.variantId)).toEqual(["cd"]);
   });
 });
+
+describe("ranking", () => {
+  it("puts exact titles before loose word matches, and drops video", async () => {
+    const { toListings, titleIs } = await import("../src/search");
+    const want = ["kind", "blue"];
+    expect(titleIs("Miles Davis - Kind of Blue [180 Gram]", want)).toBe(true);
+    expect(titleIs("Winter - What Kind Of Blue Are You? [LP]", want)).toBe(false);
+    expect(titleIs("Aja LP", ["aja"])).toBe(true);
+    expect(titleIs("Aja Monet - Color of Rain", ["aja"])).toBe(false);
+    const p = (title: string) => ({ id: title, title, variants: [{ id: title, price: { amount: 2000, currency: "USD" } }] });
+    const out = toListings({ products: [p("Alexandre Aja - High Tension [DVD]"), p("Aja Monet - Color of Rain [Vinyl]"), p("Steely Dan - Aja [Vinyl]")] }, "s", "S", parseQuery("Aja"));
+    expect(out.map((l) => [l.title, l.exactTitle])).toEqual([
+      ["Aja Monet - Color of Rain [Vinyl]", false],
+      ["Steely Dan - Aja [Vinyl]", true],
+    ]);
+  });
+});

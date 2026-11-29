@@ -135,6 +135,8 @@ export interface Listing {
   grade: Grade | null;
   matched: string[];
   missed: string[];
+  /** One part of the title is exactly the search ("Miles Davis - Kind of Blue", not "What Kind of Blue Are You?"). */
+  exactTitle: boolean;
   discogs: DiscogsMatch | null;
 }
 
@@ -175,9 +177,10 @@ export async function searchStores(
   const query = parseQuery(raw);
   const perStore = await Promise.all(domains.map((d) => searchOne(d, query, fetcher, opts.profileUrl, now)));
   const listings = perStore.flatMap((r) => r.listings);
-  // Best match to what was asked, then in stock, then cheapest. This orders records, not stores.
+  // Exact title phrase first, then pressing hints matched, then in stock, then cheapest. This orders records, not stores.
   listings.sort(
     (a, b) =>
+      Number(b.exactTitle) - Number(a.exactTitle) ||
       b.matched.length - a.matched.length ||
       Number(b.available !== false) - Number(a.available !== false) ||
       (a.priceMinor ?? Infinity) - (b.priceMinor ?? Infinity),
@@ -341,6 +344,17 @@ function descText(d: unknown): string {
 
 const STOPWORDS = new Set(["the", "a", "an", "of", "and", "&", "by", "on", "in", "lp", "vinyl"]);
 
+/** True when one part of the title ("Artist - Title [Format]") is exactly what was searched for. */
+export function titleIs(title: string, wanted: string[]): boolean {
+  if (!wanted.length) return false;
+  return title
+    .split(/\s[-–—:|]\s|[:[\]()/]/)
+    .some((part) => {
+      const w = words(part);
+      return w.length === wanted.length && w.every((x, i) => x === wanted[i]);
+    });
+}
+
 export function words(s: string): string[] {
   return s
     .toLowerCase()
@@ -351,9 +365,10 @@ export function words(s: string): string[] {
 }
 
 /** What a listing is, from its title, variant and type. Records are what we're after. */
-export type Format = "vinyl" | "cd" | "cassette" | "digital" | "merch" | "other";
+export type Format = "vinyl" | "cd" | "cassette" | "digital" | "merch" | "video" | "other";
 export function formatOf(text: string): Format {
   if (/\b(t-?shirt|tee|hoodie|sweatshirt|tote|hat|cap|poster|slipmat|sticker|mug|socks|pin|patch|apparel)\b/i.test(text)) return "merch";
+  if (/\b(dvd|blu-?ray|4k|uhd|vhs|film|movie)\b/i.test(text)) return "video";
   if (/\b(mp3|flac|wav|aiff|digital (album|download|track)|download)\b/i.test(text)) return "digital";
   if (/\b(vinyl|lp|2lp|3lp|12"|12 inch|7"|7 inch|10"|record)\b/i.test(text)) return "vinyl";
   if (/\b(cd|compact disc|2cd)\b/i.test(text)) return "cd";
@@ -384,7 +399,7 @@ export function toListings(data: Json, store: string, storeName: string, query: 
       if (query.maxPriceMinor != null && price && price.amount > query.maxPriceMinor) continue;
       const variantTitle = isStr(v.title) && !/^default title$/i.test(v.title) ? v.title : null;
       const format = formatOf([variantTitle, title, productType, ...tags].filter(Boolean).join(" "));
-      if (format === "merch" || format === "digital" || format === "cassette") continue;
+      if (format === "merch" || format === "digital" || format === "cassette" || format === "video") continue;
       if (format === "cd" && !wantsCd) continue;
       const grade = gradeIn([variantTitle, title, description].filter(Boolean).join(" \n "));
       if (query.minGrade && grade && !gradeAtLeast(grade, query.minGrade)) continue;
@@ -403,7 +418,7 @@ export function toListings(data: Json, store: string, storeName: string, query: 
         variantId: isStr(v.id) ? v.id : null,
         title,
         variantTitle,
-        priceMinor: price?.amount ?? null,
+        priceMinor: price && price.amount > 0 ? price.amount : null,
         currency: price?.currency ?? null,
         available: isObj(v.availability) && typeof v.availability.available === "boolean" ? v.availability.available : null,
         url: isStr(v.url) ? v.url : isStr(p.url) ? p.url : null,
@@ -413,6 +428,7 @@ export function toListings(data: Json, store: string, storeName: string, query: 
         grade,
         matched,
         missed,
+        exactTitle: titleIs(title, wanted),
         discogs: null,
       };
       const better =

@@ -251,7 +251,7 @@ async function search(q) {
     sout.replaceChildren(el("div", { class: "panel verdict error" }, el("h2", { text: "Search failed" }), el("p", { text: String(e) })));
   } finally { for (const b of document.querySelectorAll("button")) b.disabled = false; }
 }
-function usd(minor, cur) { return minor == null ? "?" : (cur && cur !== "USD" ? cur + " " : "$") + (minor / 100).toFixed(2); }
+function usd(minor, cur) { return minor == null ? "price n/a" : (cur && cur !== "USD" ? cur + " " : "$") + (minor / 100).toFixed(2); }
 function safeHref(u) { try { const x = new URL(u); return x.protocol === "https:" ? x.href : null; } catch { return null; } }
 function renderSearch(r) {
   const wrap = el("div");
