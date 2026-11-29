@@ -1,8 +1,33 @@
 name = "relay"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
-# No bindings, no secrets. Relay only makes signed-out GET requests to public discovery URLs.
+# No bindings are declared here. Relay makes signed-out requests only: GETs for public discovery
+# documents and read-only MCP catalog searches. Two optional secrets, a Discogs application's
+# consumer key and secret, turn on Discogs matching. They are set with `wrangler secret put`,
+# never in this file.
 
-# Served at relay.runoutlabs.ai. The workers.dev URL stays on so earlier links keep working.
-workers_dev = true
-routes = [{ pattern = "relay.runoutlabs.ai", custom_domain = true }]
+# Served only at relay.runoutlabs.ai. The workers.dev URL and preview URLs are off, so a deploy
+# from this file doesn't turn them back on.
+workers_dev = false
+preview_urls = false
+
+routes = [
+  { pattern = "relay.runoutlabs.ai", custom_domain = true }
+]
+
+# Requests carry user-supplied domains and search queries, so query strings are removed from
+# logged URLs, automatic per-request invocation logs are off, logs aren't stored, and tracing is
+# off. Relay writes no logs of its own; what remains is live viewing of uncaught errors.
+[observability]
+enabled = true
+head_sampling_rate = 1
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = false
+persist = false
+
+[observability.traces]
+enabled = false

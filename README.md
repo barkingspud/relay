@@ -82,6 +82,20 @@ npm run dev       # wrangler dev, http://localhost:8787
 npm run deploy    # wrangler deploy (needs a Cloudflare login)
 ```
 
+### Deployment
+
+- **Hostname.** Relay is served at `relay.runoutlabs.ai` only. `wrangler.toml` sets `workers_dev = false` and `preview_urls = false`, so a deploy doesn't re-enable the workers.dev URL or per-version preview URLs.
+- **Access.** The goal is anonymous public access: no one needs to sign in to use Relay. While a new deployment is being checked, the hostname may sit temporarily behind Cloudflare Access. That is an operational step, not part of the application, and it is removed when the deployment is made public.
+- **Discogs.** Relay is deployed and checked first without the optional Discogs credentials. Without them, listings link to a Discogs search instead of a matched release.
+- **Observability.** Requests carry user-supplied domains and search queries, so the settings are conservative:
+  - query strings are removed from logged URLs;
+  - automatic per-request invocation logs are off;
+  - logs aren't persisted;
+  - tracing is off.
+
+  Relay writes no logs of its own, so what is left is live viewing of uncaught errors, plus Cloudflare's standard request metrics. The result is limited monitoring: there is no stored request history to search afterwards. Sampling is 100%.
+- **Authorization.** Deploying, and opening the hostname to the public, are each separate steps that need the owner's authorization.
+
 The Worker has no bindings. It has two optional secrets, the consumer key and secret of a Discogs application registered for Relay (`npx wrangler secret put DISCOGS_CONSUMER_KEY` and `npx wrangler secret put DISCOGS_CONSUMER_SECRET`). Use an app registered for Relay alone, not a personal token or another app's keys. Tests use a fake network (`test/helpers.ts`), with fixtures modelled on the spec's own examples and on documents seen in the wild, renamed to `.example` hosts.
 
 ## What's next
