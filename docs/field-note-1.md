@@ -26,7 +26,7 @@ The spec already has the way through. `supported_versions` lets a company serve 
 
 Relay keeps going after the version gate and marks the rest of the trace as advisory: what each document would need if it said 1.0.
 
-Two things would change, and both are small. 1.0 requires a `description` on every entry in `agent.protocols`, so an agent can tell what the agent behind each endpoint helps with before it picks one. 0.4 didn't ask for it, so the documents don't have it. And under 1.0's UCP extension, a company that offers both Poppy sign-in and UCP account linking has to advertise `private_key_jwt` on its sign-in server, because that's how a personal agent proves who it is. Both are one-line changes for a platform, and both arrive with the version bump.
+Two things would change, and both are small. 1.0 requires a `description` on every entry in `agent.protocols`, so an agent can tell what the agent behind each endpoint helps with before it picks one. 0.4 didn't ask for it, so the documents don't have it. The other isn't new in 1.0: the UCP extension, in 0.4 as in 1.0, asks a company that offers both Poppy sign-in and UCP account linking to advertise `private_key_jwt` on its sign-in server, because that's how a personal agent proves who it is. It only matters for signing in through Poppy. Signed-out shopping works without it.
 
 The rest of discovery holds up well. My favourite part of the spec is the two-sided issuer check. The store's domain names its OAuth issuer, and the issuer's own metadata lists the store's domain back. Copy a `poppy.json` to another domain and it stops speaking for anyone. All eight passed that check in both directions.
 
@@ -40,10 +40,10 @@ That's most of what a crate digger's agent needs. "Find a first pressing of this
 
 Next sprint, Relay gets its own identity as a personal agent: a client metadata document, signing keys, and real Session headers. That lets it go past the front door to the endpoints that need a Session, such as the tasks endpoint, where a company says what it doesn't offer through the protocol.
 
-Relay is Apache-2.0 at [github.com/barkingspud/relay](https://github.com/barkingspud/relay), and the live inspector is at [relay.barkingspud.workers.dev](https://relay.barkingspud.workers.dev). It uses only the public spec and public endpoints. Try it on your own domain.
+Relay is Apache-2.0 at [github.com/barkingspud/relay](https://github.com/barkingspud/relay), and the live inspector is at [relay.runoutlabs.ai](https://relay.runoutlabs.ai). It uses only the public spec and public endpoints. Try it on your own domain.
 
 *Disclosure: I lead sales engineering at NiCE Cognigy. Relay is a personal Runout Labs project built only on the public spec and public endpoints.*
 
 ---
 
-**Method.** Nine domains chosen by hand on 28 Nov 2026 (list in `src/sample.ts`). Each was inspected with Relay, running on Cloudflare, against the pinned 1.0 spec. The aggregate is at [/api/sample](https://relay.barkingspud.workers.dev/?sample=1). Relay sends signed-out GET requests to public discovery URLs only. Findings are tallied across documents and not reported per store.
+**Method.** Nine domains chosen by hand on 28 Nov 2026 (list in `src/sample.ts`). Each was inspected with Relay, running on Cloudflare, against the pinned 1.0 spec. The aggregate is at [/api/sample](https://relay.runoutlabs.ai/?sample=1). Relay sends signed-out GET requests to public discovery URLs only. Findings are tallied across documents and not reported per store.

@@ -77,3 +77,5 @@ export function compatible(a: Version, b: Version): boolean {
 }
 
 export const IMPLEMENTED: Version = { major: 1, minor: 0 };
+/** The fallback Relay also implements, because the documents live today still declare it. */
+export const LEGACY: Version = { major: 0, minor: 4 };

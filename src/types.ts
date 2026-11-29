@@ -12,7 +12,7 @@ export interface Check {
 }
 
 export interface HttpExchange {
-  method: "GET";
+  method: "GET" | "POST";
   url: string;
   status: number | null;
   /** Only an allowlist of response headers is kept; cookies never are. */
@@ -21,6 +21,8 @@ export interface HttpExchange {
   body?: string;
   error?: string;
   ms: number;
+  /** For POSTs: what Relay sent, for the trace. */
+  requestBody?: string;
 }
 
 export interface Step {
@@ -73,6 +75,19 @@ export interface Report {
   signedOut: string[];
   steps: Step[];
   counts: Record<Level, number>;
+  /** True when the document was used through the 0.4 fallback. */
+  fallback: boolean;
+  /** True when only sign-in checks fail, so the document is usable signed out. */
+  signedOutOnly: boolean;
+  ucp: UcpInfo | null;
+}
+
+export interface UcpInfo {
+  profileUrl: string;
+  version: string | null;
+  capabilities: string[];
+  /** The dev.ucp.shopping MCP endpoint, where catalog search lives. */
+  mcpEndpoint: string | null;
 }
 
 export type Fetcher = (url: string, init: RequestInit) => Promise<Response>;

@@ -206,3 +206,23 @@ describe("sample summary", () => {
     expect(s.findings.find((f) => f.id === "ucp.hosts")).toBeTruthy();
   });
 });
+
+describe("0.4 fallback (3.4 with two implemented versions)", () => {
+  it("uses a 0.4 document, reports 1.0 gaps, and stays usable signed out", async () => {
+    const r = await inspect("www.records.example", fakeNet(PLATFORM_ROUTES), new Date(), { fallback04: true });
+    expect(r.fallback).toBe(true);
+    expect(r.chosenVersion).toBe("0.4");
+    expect(r.verdict).toBe("usable");
+    expect(r.signedOutOnly).toBe(true);
+    expect(has(r, "warn", "version.fallback")).toBe(true);
+    expect(has(r, "info", "agent.description")).toBe(true);
+    expect(has(r, "fail", "ucp.pkjwt")).toBe(true); // also a MUST in 0.4's UCP extension
+    expect(r.ucp?.mcpEndpoint).toBe("https://records.platform.example/api/ucp/mcp");
+  });
+
+  it("is off by default", async () => {
+    const r = await inspect("www.records.example", fakeNet(PLATFORM_ROUTES));
+    expect(r.fallback).toBe(false);
+    expect(r.verdict).toBe("not-usable");
+  });
+});

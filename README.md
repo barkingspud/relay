@@ -1,10 +1,21 @@
 # Runout Relay
 
-**What does a personal agent see at your front door?**
+**What does a personal agent see at your front door?** And can it find you a record there?
 
 Relay is an open-source probe and inspector for the [Personal Agent Protocol (Poppy) 1.0](https://personalagentprotocol.org/docs/1.0/spec), built from the personal-agent side. Give it a domain and it does what a Poppy 1.0 Personal Agent does before its first request: fetch `/.well-known/poppy.json`, choose a protocol version, check the document, find and verify the OAuth issuer, and read any linked profile. It shows every step as a trace, with the spec section behind each check.
 
-Sprint 1 is discovery only. Relay is signed out and read only: it sends plain `GET` requests to public discovery URLs, with no Session header, token, or cookie, and it never calls an endpoint that acts on anything.
+Relay is signed out. Discovery is plain `GET` requests to public discovery URLs. Search (Sprint 2) adds one read-only call per store, UCP catalog search. Relay sends no Session header, token, or cookie, and it never calls an endpoint that changes anything.
+
+## Find a pressing (Sprint 2)
+
+Type what you want, such as `Aja, original US, VG+, under $40`. For each store in the sample, Relay:
+
+1. Discovers the store through Poppy with the **0.4 fallback** on. Relay implements 1.0 and 0.4, and spec 3.4 has an agent choose the newest version it implements. The documents live today declare 0.4, so the trace says when the fallback was used. Rules that are new in 1.0 are reported as gaps, not failures.
+2. Reads the store's UCP profile from discovery and calls `search_catalog` on its `dev.ucp.shopping` MCP endpoint. The query goes as text, and the price goes as a filter. The call names Relay's UCP platform profile (`/ucp/profile.json`) in `meta["ucp-agent"]` and the `UCP-Agent` header. This is UCP used on its own, which the Poppy `ucp` extension allows; Relay doesn't send the Poppy Session header yet.
+3. Checks grade and pressing hints (`original`, `US`, `mono`, …) against each listing's text. Listings below the grade you asked for are dropped. Hints show as matched or missed and never filter.
+4. Matches listings to Discogs releases, by barcode first and then title, when Relay's own Discogs app key and secret are set. A title match is labelled as a best guess. Without them, each listing links to a Discogs search.
+
+Results are listed cheapest first. The per-store trace is in alphabetical order and shows every request and response.
 
 ## What it checks
 
@@ -23,10 +34,12 @@ Every response body Relay shows is redacted first: values under token-, secret-,
 
 ## Use it
 
-Live: **https://relay.barkingspud.workers.dev** ([record-store sample](https://relay.barkingspud.workers.dev/?sample=1))
+Live: **https://relay.runoutlabs.ai** ([record-store sample](https://relay.runoutlabs.ai/?sample=1))
 
 - Page: `/` (share a result with `/?domain=example.com`)
 - API: `GET /api/inspect?domain=example.com` returns the full report as JSON
+- Search: `GET /api/search?q=...` (optional `&stores=a.com,b.com`, up to 12)
+- Inspect with the 0.4 fallback: `/api/inspect?domain=example.com&fallback=0.4`
 - Sample: `GET /api/sample` inspects the record-store sample in `src/sample.ts` and returns an aggregate tally only. It counts how often each finding appears; it doesn't rank stores.
 
 Results are cached for five minutes so a demo doesn't hit the same store repeatedly.
@@ -41,12 +54,11 @@ npm run dev       # wrangler dev, http://localhost:8787
 npm run deploy    # wrangler deploy (needs a Cloudflare login)
 ```
 
-The Worker has no bindings and no secrets. Tests use a fake network (`test/helpers.ts`), with fixtures modelled on the spec's own examples and on documents seen in the wild, renamed to `.example` hosts.
+The Worker has no bindings. It has two optional secrets, the consumer key and secret of a Discogs application registered for Relay (`npx wrangler secret put DISCOGS_CONSUMER_KEY` and `npx wrangler secret put DISCOGS_CONSUMER_SECRET`). Use an app registered for Relay alone, not a personal token or another app's keys. Tests use a fake network (`test/helpers.ts`), with fixtures modelled on the spec's own examples and on documents seen in the wild, renamed to `.example` hosts.
 
 ## What's next
 
-- Sprint 2: a Personal Agent identity (client metadata document, JWKS, delegated keys) so Relay can send a real Session header and read the `tasks` endpoint and signed-out APIs.
-- Later: signed-in flows against a test fixture, and approval experiments.
+- Sprint 3: Relay as a personal agent that talks to any Poppy 1.0 Company Agent. It gets an agent identity (client metadata document, JWKS, delegated keys), real Session headers, the conversation protocol, sign-in, and a transcript view. See [docs/sprint-3.md](docs/sprint-3.md).
 
 ## Scope and conduct
 
