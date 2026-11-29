@@ -3,7 +3,7 @@
 // written to a shared cache goes through here first. This is pattern- and name-based: it can't
 // recognize every secret, so callers also prefer Relay-written messages over upstream text.
 
-import { depthWithin, MAX_JSON_DEPTH } from "./limits";
+import { depthWithin, MAX_JSON_DEPTH, parseBoundedJson } from "./limits";
 
 // Matched against the end of a key, so `access_token` is hidden but `token_endpoint` is not.
 const SENSITIVE_NAME =
@@ -71,20 +71,163 @@ export function redactString(s: string): string {
     .replace(LONG_SECRETISH, REDACTED);
 }
 
-/** Redact a body for display: structurally if it is JSON, by pattern otherwise. */
-export function redactText(text: string): string {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return JSON.stringify(redactValue(parsed), null, 2);
-  } catch {
-    return redactString(text);
-  }
+/** Longest body text Relay shows in one trace exchange, in UTF-16 code units. */
+export const MAX_SHOWN_BODY = 8000;
+
+/**
+ * Redact a body for display: structurally if it is JSON within the depth limit, by pattern
+ * otherwise. Output is capped at `max` code units while it is built, never by formatting
+ * everything and cutting afterwards.
+ */
+export function redactText(text: string, max = MAX_SHOWN_BODY): string {
+  const parsed = parseBoundedJson(text);
+  if (parsed.ok) return boundedJson(redactValue(parsed.value), max);
+  return sanitizeText(text, max);
 }
 
-/** Free text from upstream or from a value Relay interpolated: redacted, URLs cleaned, length capped. */
+/**
+ * Free text from upstream or from a value Relay interpolated: redacted, URLs cleaned, length
+ * capped. The input is cut before redaction, at a margin above the cap, and a token straddling
+ * that cut is dropped, so a partial secret is never shown. Limits count UTF-16 code units and
+ * never split a surrogate pair; malformed text is made well formed.
+ */
 export function sanitizeText(s: string, max = MAX_TEXT): string {
-  const r = redactString(s);
-  return r.length > max ? `${r.slice(0, max)}…` : r;
+  const margin = max * 2 + 256;
+  const cut = s.length > margin;
+  const input = cut ? sliceUnits(s, margin).replace(/\S+$/, "") : s;
+  const r = wellFormed(redactString(input));
+  return r.length > max || cut ? `${sliceUnits(r, max)}…` : r;
+}
+
+/** The first `n` UTF-16 code units of `s`, one fewer when the cut would split a surrogate pair. */
+export function sliceUnits(s: string, n: number): string {
+  if (s.length <= n) return s;
+  const end = n > 0 && isHigh(s.charCodeAt(n - 1)) && isLow(s.charCodeAt(n)) ? n - 1 : n;
+  return s.slice(0, Math.max(0, end));
+}
+
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+
+/** `s` with every unpaired surrogate replaced by U+FFFD, so encoding it can't throw. */
+export function wellFormed(s: string): string {
+  return s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
+/**
+ * Pretty JSON of a value already checked for depth, built up to `max` code units and then
+ * stopped, with a marker. Strings are cut before they are quoted.
+ */
+export function boundedJson(value: unknown, max: number): string {
+  let out = "";
+  let over = false;
+  const push = (t: string) => {
+    if (over) return;
+    if (out.length + t.length <= max) out += t;
+    else {
+      out += sliceUnits(t, max - out.length);
+      over = true;
+    }
+  };
+  const walk = (v: unknown, indent: string, depth: number): void => {
+    if (over) return;
+    if (depth > MAX_JSON_DEPTH) return push(JSON.stringify("[omitted: nested too deeply]"));
+    if (typeof v === "string") return push(JSON.stringify(wellFormed(sliceUnits(v, max))));
+    if (typeof v === "number") return push(Number.isFinite(v) ? String(v) : "null");
+    if (typeof v === "boolean" || v === null) return push(String(v));
+    if (Array.isArray(v) || (v && typeof v === "object")) {
+      const entries: [string | null, unknown][] = Array.isArray(v) ? v.map((x) => [null, x]) : Object.entries(v);
+      if (!entries.length) return push(Array.isArray(v) ? "[]" : "{}");
+      const inner = `${indent}  `;
+      push(Array.isArray(v) ? "[\n" : "{\n");
+      entries.forEach(([k, x], i) => {
+        if (over) return;
+        push(inner + (k === null ? "" : `${JSON.stringify(wellFormed(sliceUnits(k, 200)))}: `));
+        walk(x, inner, depth + 1);
+        push(i < entries.length - 1 ? ",\n" : "\n");
+      });
+      return push(indent + (Array.isArray(v) ? "]" : "}"));
+    }
+    push("null");
+  };
+  walk(value, "", 0);
+  return over ? `${out}\n… (the rest is not shown)` : out;
+}
+
+// ---------- Typed diagnostic values ----------
+
+/** A short plain token: what a diagnostic may quote from a document. */
+const PLAIN_TOKEN = /^[A-Za-z0-9._:@+\/-]{1,64}$/;
+
+/**
+ * A document value as a diagnostic sentence may name it: a short plain token or number quoted,
+ * anything else (objects, lists, long or unusual text) only by its type. Never a serialized object.
+ */
+export function describeValue(v: unknown): string {
+  if (v === undefined) return "missing";
+  if (v === null || typeof v === "boolean") return String(v);
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "a number";
+  if (typeof v === "string") return v === "" ? '""' : PLAIN_TOKEN.test(v) && !looksSecret(v) ? JSON.stringify(v) : "a string Relay doesn't show";
+  return Array.isArray(v) ? "a list" : "an object";
+}
+
+/** A name from a document (a key, a type, a version) if it is a plain token, else a placeholder. */
+export function nameOf(v: unknown): string {
+  return typeof v === "string" && PLAIN_TOKEN.test(v) && !looksSecret(v) ? v : "(a name Relay doesn't show)";
+}
+
+/** A URL value in a diagnostic: shown cleaned when it is an HTTPS URL, otherwise described by type. */
+export function describeUrl(v: unknown): string {
+  if (typeof v !== "string") return describeValue(v);
+  try {
+    if (new URL(v).protocol === "https:") return displayUrl(v);
+  } catch {
+    /* not a URL */
+  }
+  return describeValue(v);
+}
+
+/** Response header values Relay keeps, reduced to the forms it expects. */
+export function headerView(name: string, value: string): string {
+  const v = value.trim();
+  const ok =
+    name === "content-length" ? /^\d{1,15}$/.test(v)
+    : name === "content-type" ? /^[\w.+-]+\/[\w.+-]+(\s*;\s*[\w.+-]+=("?)[\w.+-]+\2)*$/.test(v) && v.length <= 200
+    : name === "cache-control" ? /^[\w=, -]{1,200}$/.test(v)
+    : name === "access-control-allow-origin" ? v === "*" || /^https:\/\/[a-z0-9.-]+$/i.test(v)
+    : /^[\w.=, -]{1,60}$/.test(v);
+  return ok ? v : "[not shown: unexpected value]";
+}
+
+// ---------- Shareable routing URLs ----------
+
+const PLAIN_SEGMENT = /^[A-Za-z0-9._~-]{1,64}$/;
+
+/**
+ * True when a URL carries nothing Relay would hide: no userinfo, query or fragment, at most a
+ * few short plain path segments, none of them secret-shaped. Only such URLs are written to the
+ * shared cache or shown in full; others are used for routing within one request only.
+ */
+export function isShareableUrl(raw: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.username || u.password || u.search || u.hash || /[?#@]/.test(raw.replace(/^https:\/\/[^/]*/, ""))) return false;
+  const segments = u.pathname.split("/").filter(Boolean);
+  return u.pathname.length <= 256 && segments.length <= 8 && segments.every((seg) => PLAIN_SEGMENT.test(seg) && !looksSecret(seg));
+}
+
+/** A routing URL for public output: as written when shareable, otherwise its origin with the rest withheld. */
+export function publicUrl(raw: string): string {
+  if (isShareableUrl(raw)) return displayUrl(raw);
+  try {
+    return `${new URL(raw).origin}/[rest not shown]`;
+  } catch {
+    return "[unparseable URL]";
+  }
 }
 
 /**
@@ -112,6 +255,6 @@ export function displayUrl(raw: string): string {
   return u.href;
 }
 
-function looksSecret(v: string): boolean {
+export function looksSecret(v: string): boolean {
   return new RegExp(JWT.source).test(v) || new RegExp(LONG_SECRETISH.source).test(v) || /^[A-Za-z0-9_-]{32,}$/.test(v);
 }

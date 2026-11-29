@@ -12,7 +12,14 @@ export const DEADLINE_MS = 20_000;
 /** Stores (or sample domains) worked on at the same time. Each store's own requests run one after another. */
 export const STORE_CONCURRENCY = 4;
 
-export type LimitKind = "destination" | "budget" | "deadline" | "too-large" | "bad-body";
+/**
+ * Why an outbound operation didn't complete. `budget` and `deadline` are this invocation's own
+ * limits (planned work was cut short); `timeout` is one upstream's own time limit, an ordinary
+ * upstream failure that leaves the rest of the invocation's work unaffected.
+ */
+export type LimitKind = "destination" | "budget" | "deadline" | "timeout" | "too-large" | "bad-body";
+/** Typed outcome of one outbound request, as recorded on its trace exchange. */
+export type FetchOutcome = LimitKind | "network" | "cancelled";
 
 /** A typed refusal. Its message is written by Relay, never copied from upstream, so it is safe to show. */
 export class LimitError extends Error {
@@ -27,9 +34,27 @@ export class LimitError extends Error {
 
 export const isLimitError = (e: unknown): e is LimitError => e instanceof LimitError;
 
+/** True for the outcomes that mean this invocation's own limits cut planned work short. */
+export const isCut = (o: FetchOutcome | undefined): boolean => o === "budget" || o === "deadline";
+
+/** The typed outcome of a thrown fetch error. Runtime messages are never used. */
+export function outcomeOf(err: unknown): FetchOutcome {
+  if (isLimitError(err)) return err.kind;
+  if (err instanceof Error && err.name === "TimeoutError") return "timeout";
+  if (err instanceof Error && err.name === "AbortError") return "cancelled";
+  return "network";
+}
+
+/** Cancel a body without waiting: a cancellation that never settles must not hold up the response. */
+export function cancelBody(body: ReadableStream | null | undefined): void {
+  if (body) body.cancel().catch(() => {});
+}
+
 export interface InvocationOptions {
   limit?: number;
   deadlineMs?: number;
+  /** Lowers every upstream's own timeout (tests use short ones). Never raises them. */
+  upstreamTimeoutMs?: number;
   /** True when a Cache API is present, so cache operations count. Defaults to detecting `caches.default`. */
   countCache?: boolean;
 }
@@ -40,10 +65,13 @@ export class Invocation {
   readonly deadline: number;
   readonly signal: AbortSignal;
   private readonly countCache: boolean;
+  private readonly upstreamTimeoutMs: number | undefined;
   used = 0;
   fetches = 0;
   cacheOps = 0;
-  /** The first limit that stopped work, if any. */
+  /** Optional cache reads and writes skipped for lack of budget or time. They omit no planned work. */
+  cacheSkipped = 0;
+  /** The first limit that cut planned work short, if any. */
   stoppedBy: "budget" | "deadline" | null = null;
 
   constructor(opts: InvocationOptions = {}) {
@@ -52,6 +80,24 @@ export class Invocation {
     this.deadline = Date.now() + this.deadlineMs;
     this.signal = AbortSignal.timeout(this.deadlineMs);
     this.countCache = opts.countCache ?? !!(globalThis as unknown as { caches?: { default?: unknown } }).caches?.default;
+    this.upstreamTimeoutMs = opts.upstreamTimeoutMs;
+  }
+
+  /** One upstream's own timeout: its default, or lower when the invocation sets a lower one. */
+  timeoutMs(defaultMs: number): number {
+    return this.upstreamTimeoutMs === undefined ? defaultMs : Math.min(defaultMs, this.upstreamTimeoutMs);
+  }
+
+  /** Record that planned work was skipped because of this invocation's limits. */
+  curtail(kind: "budget" | "deadline"): void {
+    this.stoppedBy ??= kind;
+  }
+
+  /** The limit that would refuse new work now, or null. */
+  exhausted(reserveExtra = 0): "budget" | "deadline" | null {
+    if (this.expired()) return "deadline";
+    if (this.used + reserveExtra >= this.limit) return "budget";
+    return null;
   }
 
   expired(): boolean {
@@ -81,10 +127,43 @@ export class Invocation {
     return null;
   }
 
-  /** Reserve a Cache API operation. False means skip it (no cache present counts as a free miss). */
+  /**
+   * Reserve a Cache API operation. False means skip it (no cache present counts as a free miss).
+   * Cache operations are optional, so a refusal is counted in `cacheSkipped` and doesn't mark
+   * planned work as cut short.
+   */
   cacheOp(): boolean {
     if (!this.countCache) return true;
-    return this.reserve("cache") === null;
+    if (this.expired() || this.used >= this.limit) {
+      this.cacheSkipped++;
+      return false;
+    }
+    this.used++;
+    this.cacheOps++;
+    return true;
+  }
+
+  /**
+   * Wait for an operation that can't be cancelled (the Cache API takes no signal) no longer than
+   * the time this invocation has left. A late result is ignored and a late rejection is absorbed;
+   * the operation itself may still finish in the background.
+   */
+  async within<T>(p: Promise<T>): Promise<{ ok: true; value: T } | { ok: false; timedOut: boolean }> {
+    const settled = p.then(
+      (value) => ({ ok: true as const, value }),
+      () => ({ ok: false as const, timedOut: false }),
+    );
+    const ms = this.remainingMs();
+    if (ms <= 0 || this.signal.aborted) return { ok: false, timedOut: true };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<{ ok: false; timedOut: true }>((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, timedOut: true }), ms);
+    });
+    try {
+      return await Promise.race([settled, late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -114,16 +193,29 @@ export class Invocation {
 
   coverage(): Coverage {
     if (this.stoppedBy === null && this.expired()) this.stoppedBy = "deadline";
-    return { complete: this.stoppedBy === null, stoppedBy: this.stoppedBy, requestLimit: this.limit, requestsUsed: this.used, deadlineMs: this.deadlineMs };
+    return {
+      complete: this.stoppedBy === null,
+      stoppedBy: this.stoppedBy,
+      requestLimit: this.limit,
+      requestsUsed: this.used,
+      cacheOpsSkipped: this.cacheSkipped,
+      deadlineMs: this.deadlineMs,
+    };
   }
 }
 
-/** How much of the planned work an API response covers. */
+/**
+ * How much of the planned work an API response covers. `complete` means every planned operation
+ * ran within this invocation's limits; it doesn't mean every upstream answered well (a store that
+ * fails or times out on its own is reported on its own result). Skipped optional cache operations
+ * are counted in `cacheOpsSkipped` and don't make a response incomplete.
+ */
 export interface Coverage {
   complete: boolean;
   stoppedBy: "budget" | "deadline" | null;
   requestLimit: number;
   requestsUsed: number;
+  cacheOpsSkipped: number;
   deadlineMs: number;
 }
 
@@ -145,16 +237,28 @@ export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, in
 
 export type BodyResult = { ok: true; text: string; bytes: number } | { ok: false; error: LimitError };
 
+/** Signals that stop a body read: the upstream's own timeout, and the invocation deadline. */
+export interface ReadSignals {
+  upstream?: AbortSignal;
+  deadline?: AbortSignal;
+}
+
 /**
  * Read a response body as text, counting bytes as they arrive and stopping at `maxBytes`.
  * A declared Content-Length over the cap is refused before reading; the count itself never trusts it.
- * On refusal or deadline the stream is cancelled, and no partial text is returned.
+ * On refusal or a stop signal the stream is cancelled (without waiting for the cancellation), and no
+ * partial text is returned. A bare signal is treated as the invocation deadline.
  */
-export async function readBounded(res: Response, maxBytes: number, signal?: AbortSignal): Promise<BodyResult> {
+export async function readBounded(res: Response, maxBytes: number, signals?: AbortSignal | ReadSignals): Promise<BodyResult> {
+  const { upstream, deadline } = signals instanceof AbortSignal ? { upstream: undefined, deadline: signals } : (signals ?? {});
   const tooLarge = () => new LimitError("too-large", `The response is larger than ${formatBytes(maxBytes)}, so Relay stopped reading it.`);
+  const stopped = () =>
+    deadline?.aborted
+      ? new LimitError("deadline", "Relay stopped: this request's time budget ran out while a response was being read.")
+      : new LimitError("timeout", "The response took too long to arrive, so Relay stopped reading it.");
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
-    await cancel(res.body);
+    cancelBody(res.body);
     return { ok: false, error: tooLarge() };
   }
   if (!res.body) return { ok: true, text: "", bytes: 0 };
@@ -165,21 +269,22 @@ export async function readBounded(res: Response, maxBytes: number, signal?: Abor
   let resolveAbort: (v: "aborted") => void = () => {};
   const aborted = new Promise<"aborted">((resolve) => (resolveAbort = resolve));
   const onAbort = () => resolveAbort("aborted");
-  if (signal?.aborted) onAbort();
-  signal?.addEventListener("abort", onAbort, { once: true });
+  const stops = [upstream, deadline].filter((s): s is AbortSignal => !!s);
+  if (stops.some((s) => s.aborted)) onAbort();
+  for (const s of stops) s.addEventListener("abort", onAbort, { once: true });
   try {
     for (;;) {
       const read = reader.read();
       read.catch(() => {}); // a read left pending by an abort must not surface as unhandled
       const step = await Promise.race([read, aborted]);
       if (step === "aborted") {
-        await reader.cancel().catch(() => {});
-        return { ok: false, error: new LimitError("deadline", "Relay stopped reading the response: it ran past its time limit.") };
+        reader.cancel().catch(() => {});
+        return { ok: false, error: stopped() };
       }
       if (step.done) break;
       const chunk = step.value instanceof Uint8Array ? step.value : new TextEncoder().encode(String(step.value));
       if (bytes + chunk.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
+        reader.cancel().catch(() => {});
         return { ok: false, error: tooLarge() };
       }
       bytes += chunk.byteLength;
@@ -188,16 +293,18 @@ export async function readBounded(res: Response, maxBytes: number, signal?: Abor
     text += decoder.decode();
     return { ok: true, text, bytes };
   } catch {
-    await reader.cancel().catch(() => {});
+    reader.cancel().catch(() => {});
+    // A stream errored by a stop signal is that stop, not a bad body.
+    if (stops.some((s) => s.aborted)) return { ok: false, error: stopped() };
     return { ok: false, error: new LimitError("bad-body", "The response body couldn't be read.") };
   } finally {
-    signal?.removeEventListener("abort", onAbort);
-    reader.releaseLock();
+    for (const s of stops) s.removeEventListener("abort", onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      /* a read still pending after a stop */
+    }
   }
-}
-
-async function cancel(body: ReadableStream | null): Promise<void> {
-  if (body) await body.cancel().catch(() => {});
 }
 
 function formatBytes(n: number): string {
@@ -209,15 +316,36 @@ function formatBytes(n: number): string {
 /** Deepest nesting Relay accepts in any parsed upstream JSON. */
 export const MAX_JSON_DEPTH = 64;
 
-/** Parse JSON and refuse anything nested deeper than `maxDepth`, checked without recursion. */
-export function parseBoundedJson(text: string, maxDepth = MAX_JSON_DEPTH): { ok: true; value: unknown } | { ok: false } {
+/**
+ * Parse JSON and refuse anything nested deeper than `maxDepth`. The nesting of the text is checked
+ * first, in one pass without recursion, so over-deep input is refused before it is parsed at all.
+ */
+export function parseBoundedJson(text: string, maxDepth = MAX_JSON_DEPTH): { ok: true; value: unknown } | { ok: false; reason: "invalid" | "too-deep" } {
+  if (!textDepthWithin(text, maxDepth)) return { ok: false, reason: "too-deep" };
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
-    return { ok: false };
+    return { ok: false, reason: "invalid" };
   }
-  return depthWithin(value, maxDepth) ? { ok: true, value } : { ok: false };
+  return depthWithin(value, maxDepth) ? { ok: true, value } : { ok: false, reason: "too-deep" };
+}
+
+/** Bracket nesting of JSON text, ignoring brackets inside strings. Linear, no recursion. */
+export function textDepthWithin(text: string, maxDepth: number): boolean {
+  let depth = 0;
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (inString) {
+      if (c === 92) i++; // backslash: skip the escaped character
+      else if (c === 34) inString = false;
+    } else if (c === 34) inString = true;
+    else if (c === 123 || c === 91) {
+      if (++depth > maxDepth) return false;
+    } else if (c === 125 || c === 93) depth--;
+  }
+  return true;
 }
 
 export function depthWithin(value: unknown, maxDepth: number): boolean {

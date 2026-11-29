@@ -20,6 +20,8 @@ export interface HttpExchange {
   /** Redacted, truncated body text, for display. */
   body?: string;
   error?: string;
+  /** Typed outcome when the request didn't complete: an invocation limit (`budget`, `deadline`), this request's own `timeout`, or another failure. */
+  outcome?: import("./limits").FetchOutcome;
   ms: number;
   /** For POSTs: what Relay sent, for the trace. */
   requestBody?: string;
@@ -85,6 +87,7 @@ export interface Report {
 export interface UcpInfo {
   profileUrl: string;
   version: string | null;
+  /** For display, capped at 100 names. Catalog eligibility is decided from the full list, before this cap. */
   capabilities: string[];
   /** The dev.ucp.shopping MCP endpoint, where catalog search lives. */
   mcpEndpoint: string | null;

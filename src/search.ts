@@ -4,10 +4,10 @@
 // and the UCP extension allows UCP used on its own (UCP 2, 4). Every step lands in a trace.
 
 import { getJson, putJson } from "./cache";
-import { inspectWithRouting } from "./inspect";
-import { type Coverage, Invocation, isLimitError, LimitError, mapLimit, parseBoundedJson, readBounded, STORE_CONCURRENCY } from "./limits";
+import { inspectWithRouting, type Routing } from "./inspect";
+import { cancelBody, type Coverage, Invocation, isCut, mapLimit, outcomeOf, parseBoundedJson, readBounded, STORE_CONCURRENCY } from "./limits";
 import { checkDestination, fetchErrorText, normalizeHost, USER_AGENT } from "./net";
-import { displayUrl, redactText, sanitizeText } from "./redact";
+import { boundedJson, displayUrl, isShareableUrl, MAX_SHOWN_BODY, publicUrl, redactValue, sanitizeText, sliceUnits, wellFormed } from "./redact";
 import type { Fetcher, HttpExchange, Report } from "./types";
 
 type Json = Record<string, unknown>;
@@ -44,8 +44,21 @@ const TIMEOUT_MS = 10000;
 export const MAX_MCP_BYTES = 2 * 1024 * 1024;
 /** Largest Discogs search response Relay reads (3 results requested). */
 export const MAX_DISCOGS_BYTES = 256 * 1024;
-/** Caps on what Relay processes from one catalog response, whatever the store sends back. */
-export const CATALOG_LIMITS = { products: 50, variantsPerProduct: 100, tags: 50, media: 10, barcodes: 10, titleChars: 300, descriptionChars: 5000 } as const;
+/**
+ * Caps on what Relay processes from one catalog response, whatever the store sends back. Character
+ * caps count UTF-16 code units. `descriptionFieldChars` bounds each description field before the
+ * fields are joined and HTML is stripped; `descriptionChars` bounds the result.
+ */
+export const CATALOG_LIMITS = {
+  products: 50,
+  variantsPerProduct: 100,
+  tags: 50,
+  media: 10,
+  barcodes: 10,
+  titleChars: 300,
+  descriptionFieldChars: 5000,
+  descriptionChars: 5000,
+} as const;
 
 // ---------- Query parsing ----------
 
@@ -160,11 +173,16 @@ export interface StoreResult {
   storeName: string | null;
   discovery: Pick<Report, "verdict" | "headline" | "declaredVersion" | "chosenVersion" | "fallback" | "signedOutOnly">;
   endpoint: string | null;
-  /** `incomplete`: Relay's request budget or deadline ran out before this store was done. */
+  /**
+   * `incomplete`: Relay's request budget or deadline ran out before this store was done.
+   * `error`: the store itself failed (including its own timeout); Relay's limits weren't the cause.
+   */
   status: "ok" | "no-ucp" | "no-poppy" | "error" | "incomplete";
   note: string;
   exchanges: HttpExchange[];
   found: number;
+  /** True when the store sent more products or variants than Relay processes from one response. */
+  capped: boolean;
 }
 
 export interface SearchResponse {
@@ -173,22 +191,38 @@ export interface SearchResponse {
   profile: string;
   stores: StoreResult[];
   listings: Listing[];
-  discogs: { enabled: boolean; note: string; exchanges: HttpExchange[] };
+  discogs: DiscogsResult;
   /** Store entries that weren't valid domains. They are counted, not echoed. */
   rejectedStores: number;
-  /** Whether every store was searched within the request's limits. */
-  coverage: Coverage & { storesIncomplete: number };
+  /** Whether every store was searched, and every eligible Discogs lookup made, within the request's limits. */
+  coverage: Coverage & { storesIncomplete: number; enrichmentIncomplete: boolean };
 }
 
-/** What a search keeps about a store between requests: validated routing and a public summary. Never a full trace. */
+export interface DiscogsResult {
+  enabled: boolean;
+  /** False when Relay's own limits stopped an eligible lookup. A Discogs refusal (429, redirect) isn't a limit. */
+  complete: boolean;
+  note: string;
+  exchanges: HttpExchange[];
+}
+
+/**
+ * What a search keeps about a store between requests: validated routing and a public summary.
+ * Never a full trace. Written to the shared cache only when its endpoint is shareable (see
+ * `isShareableUrl`); otherwise it is used for the current request and rediscovered next time.
+ */
 interface DiscoveryRecord {
   host: string;
   storeName: string | null;
   discovery: StoreResult["discovery"];
   /** Validated at discovery and checked again by the destination policy on every use. */
   mcpEndpoint: string | null;
-  capabilities: string[];
+  /** Catalog search offered, decided from the profile's full capability list. */
+  catalogSearch: boolean;
 }
+
+/** v4: records carry `catalogSearch` and only shareable endpoints. v3 and earlier records are never read. */
+const DISCOVERY_NAMESPACE = "discovery:v4";
 
 /** Stores a search was asked for: normalized, de-duplicated, capped. Invalid entries are counted, never echoed. */
 export function canonicalStores(raw: string[], max: number): { stores: string[]; invalid: number } {
@@ -215,23 +249,27 @@ export async function searchStores(
   const { stores, invalid } = canonicalStores(domains, Number.MAX_SAFE_INTEGER);
 
   // Discovery documents change rarely: one cache entry holds the store set's routing records for an hour.
-  const discoveryKey = `discovery:v3:${stores.join(",")}`;
-  const known = (inv.cacheOp() ? await getJson<Record<string, DiscoveryRecord>>(discoveryKey) : null) ?? {};
+  // Cache reads and writes are waited for no longer than the request has left.
+  const discoveryKey = `${DISCOVERY_NAMESPACE}:${stores.join(",")}`;
+  const read = inv.cacheOp() ? await inv.within(getJson<Record<string, unknown>>(discoveryKey)) : null;
+  const known: Record<string, DiscoveryRecord> = {};
+  if (read?.ok && isObj(read.value)) for (const [k, v] of Object.entries(read.value)) if (isDiscoveryRecord(v) && v.host === k) known[k] = v;
   let fresh = false;
   const discover = async (domain: string): Promise<{ record: DiscoveryRecord; cached: boolean; cut: boolean }> => {
     const hit = known[domain];
-    if (hit && isDiscoveryRecord(hit)) return { record: hit, cached: true, cut: false };
+    if (hit) return { record: hit, cached: true, cut: false };
     const { report, routing, cut } = await inspectWithRouting(domain, base, now, { fallback04: true, signedOutOnly: true, invocation: inv });
-    const record = toRecord(report, routing.mcpEndpoint);
-    // Only complete answers are kept: an error, or a discovery cut short by a limit, is retried next time.
-    if (report.verdict !== "error" && !cut) {
+    const record = toRecord(report, routing);
+    // Only complete answers with shareable routing are kept: an error, a discovery cut short by a
+    // limit, or an endpoint that may carry something sensitive is rediscovered next time.
+    if (report.verdict !== "error" && !cut && (record.mcpEndpoint === null || isShareableUrl(record.mcpEndpoint))) {
       known[domain] = record;
       fresh = true;
     }
     return { record, cached: false, cut };
   };
   const perStore = await mapLimit(stores, STORE_CONCURRENCY, (d) => searchOne(d, query, fetcher, opts.profileUrl, discover, inv));
-  if (fresh && inv.cacheOp()) await putJson(discoveryKey, known, 3600);
+  if (fresh && inv.cacheOp()) await inv.within(putJson(discoveryKey, known, 3600));
   const listings = perStore.flatMap((r) => r.listings);
   // Exact title phrase first, then pressing hints matched, then in stock, then cheapest. This orders records, not stores.
   listings.sort(
@@ -243,6 +281,8 @@ export async function searchStores(
   );
   const discogs = await matchDiscogs(listings, fetcher, opts.discogs, inv);
   const storeResults = perStore.map((r) => r.store);
+  const storesIncomplete = storeResults.filter((st) => st.status === "incomplete").length;
+  const coverage = inv.coverage();
   return {
     query,
     searchedAt: now.toISOString(),
@@ -251,11 +291,12 @@ export async function searchStores(
     listings,
     discogs,
     rejectedStores: invalid,
-    coverage: { ...inv.coverage(), storesIncomplete: storeResults.filter((st) => st.status === "incomplete").length },
+    // One completion result: the response, the page, and the cache decision all read this.
+    coverage: { ...coverage, complete: coverage.complete && storesIncomplete === 0 && discogs.complete, storesIncomplete, enrichmentIncomplete: !discogs.complete },
   };
 }
 
-function toRecord(report: Report, mcpEndpoint: string | null): DiscoveryRecord {
+function toRecord(report: Report, routing: Routing): DiscoveryRecord {
   return {
     host: report.host ?? "",
     storeName: report.organization?.name ?? null,
@@ -267,13 +308,16 @@ function toRecord(report: Report, mcpEndpoint: string | null): DiscoveryRecord {
       fallback: report.fallback,
       signedOutOnly: report.signedOutOnly,
     },
-    mcpEndpoint,
-    capabilities: report.ucp?.capabilities ?? [],
+    mcpEndpoint: routing.mcpEndpoint,
+    catalogSearch: routing.catalogSearch,
   };
 }
 
+/** A cached record of the current shape, with nothing a fresh one couldn't hold. */
 function isDiscoveryRecord(v: unknown): v is DiscoveryRecord {
-  return isObj(v) && isStr(v.host) && isObj(v.discovery) && Array.isArray(v.capabilities) && (v.mcpEndpoint === null || isStr(v.mcpEndpoint));
+  if (!isObj(v) || !isStr(v.host) || typeof v.catalogSearch !== "boolean" || !isObj(v.discovery) || !isStr(v.discovery.verdict) || !isStr(v.discovery.headline)) return false;
+  if (!(v.storeName === null || isStr(v.storeName))) return false;
+  return v.mcpEndpoint === null || (isStr(v.mcpEndpoint) && isShareableUrl(v.mcpEndpoint));
 }
 
 async function searchOne(
@@ -291,15 +335,22 @@ async function searchOne(
     store: record.host || domain,
     storeName: record.storeName,
     discovery: record.discovery,
-    endpoint: endpoint ? displayUrl(endpoint) : null,
+    endpoint: endpoint ? publicUrl(endpoint) : null,
     status: "ok",
     note: "",
     exchanges: [],
     found: 0,
+    capped: false,
   };
   if (cut) {
     store.status = "incomplete";
     store.note = limitNote(inv);
+    return { store, listings: [] };
+  }
+  if (record.discovery.verdict === "error") {
+    // Discovery failed on the store's side (unreachable, timed out, bad body): not a missing document.
+    store.status = "error";
+    store.note = record.discovery.headline;
     return { store, listings: [] };
   }
   if (record.discovery.verdict !== "usable") {
@@ -307,7 +358,7 @@ async function searchOne(
     store.note = record.discovery.headline;
     return { store, listings: [] };
   }
-  if (!endpoint || !record.capabilities.includes("dev.ucp.shopping.catalog.search")) {
+  if (!endpoint || !record.catalogSearch) {
     store.status = "no-ucp";
     store.note = "The store doesn't offer UCP catalog search over MCP.";
     return { store, listings: [] };
@@ -325,16 +376,16 @@ async function searchOne(
     method: "tools/call",
     params: { name: "search_catalog", arguments: { meta: { "ucp-agent": { profile: profileUrl } }, catalog } },
   };
-  const { exchange, json, limit } = await postJsonRpc(fetcher, endpoint, body, profileUrl, inv);
+  const { exchange, json } = await postJsonRpc(fetcher, endpoint, body, profileUrl, inv);
   store.exchanges.push(exchange);
-  if (limit && (limit.kind === "budget" || (limit.kind === "deadline" && inv.expired()))) {
+  if (isCut(exchange.outcome)) {
     store.status = "incomplete";
     store.note = limitNote(inv);
     return { store, listings: [] };
   }
-  if (limit) {
+  if (exchange.outcome) {
     store.status = "error";
-    store.note = limit.message;
+    store.note = exchange.outcome === "timeout" ? "The store's catalog search didn't answer in time." : (exchange.error ?? "The catalog search failed.");
     return { store, listings: [] };
   }
   const result = extractResult(json);
@@ -345,7 +396,8 @@ async function searchOne(
   }
   const listings = toListings(result.data, store.store, store.storeName ?? store.store, query);
   store.found = listings.length;
-  store.note = `${listings.length} listing${listings.length === 1 ? "" : "s"} from UCP catalog search${record.discovery.fallback ? ", found through the 0.4 fallback" : ""}${cached ? " (discovery reused from the last hour)" : ""}.`;
+  store.capped = catalogCapped(result.data);
+  store.note = `${listings.length} listing${listings.length === 1 ? "" : "s"} from UCP catalog search${record.discovery.fallback ? ", found through the 0.4 fallback" : ""}${cached ? " (discovery reused from the last hour)" : ""}${store.capped ? `. Relay read the first ${CATALOG_LIMITS.products} products and ${CATALOG_LIMITS.variantsPerProduct} variants of each` : ""}.`;
   return { store, listings };
 }
 
@@ -361,10 +413,11 @@ async function postJsonRpc(
   body: unknown,
   profileUrl: string,
   inv: Invocation,
-): Promise<{ exchange: HttpExchange; json: unknown; limit: LimitError | null }> {
+): Promise<{ exchange: HttpExchange; json: unknown }> {
   const started = Date.now();
-  const exchange: HttpExchange = { method: "POST", url: displayUrl(url), status: null, headers: {}, ms: 0, requestBody: sanitizeText(JSON.stringify(body, null, 2), 4000) };
-  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const exchange: HttpExchange = { method: "POST", url: publicUrl(url), status: null, headers: {}, ms: 0, requestBody: sanitizeText(JSON.stringify(body, null, 2), 4000) };
+  const timeoutMs = inv.timeoutMs(TIMEOUT_MS);
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
     const res = await fetcher(url, {
       method: "POST",
@@ -382,30 +435,36 @@ async function postJsonRpc(
     const ct = res.headers.get("content-type") ?? "";
     if (ct) exchange.headers["content-type"] = sanitizeText(ct, 200);
     if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
+      cancelBody(res.body);
       exchange.ms = Date.now() - started;
-      return { exchange, json: { httpStatus: res.status }, limit: null };
+      return { exchange, json: { httpStatus: res.status } };
     }
-    const read = await readBounded(res, MAX_MCP_BYTES, AbortSignal.any([signal, inv.signal]));
+    const read = await readBounded(res, MAX_MCP_BYTES, { upstream: signal, deadline: inv.signal });
     exchange.ms = Date.now() - started;
     if (!read.ok) {
       exchange.error = read.error.message;
-      return { exchange, json: null, limit: read.error };
+      exchange.outcome = read.error.kind;
+      if (read.error.kind === "deadline") inv.curtail("deadline");
+      return { exchange, json: null };
     }
     const json = parseRpcBody(read.text, ct);
-    exchange.body = json ? shorten(redactText(JSON.stringify(traceView(json)))) : "[not shown: the body isn't JSON-RPC]";
-    return { exchange, json: json ?? { httpStatus: res.status }, limit: null };
+    // Built from the depth-checked value: redacted structurally, then formatted up to a fixed size.
+    exchange.body = json ? boundedJson(redactValue(traceView(json)), MAX_SHOWN_BODY) : "[not shown: the body isn't JSON-RPC]";
+    return { exchange, json: json ?? { httpStatus: res.status } };
   } catch (err) {
     exchange.ms = Date.now() - started;
-    exchange.error = fetchErrorText(err, TIMEOUT_MS);
-    return { exchange, json: null, limit: isLimitError(err) ? err : null };
+    exchange.error = fetchErrorText(err, timeoutMs);
+    exchange.outcome = outcomeOf(err);
+    return { exchange, json: null };
   }
 }
 
 /**
  * A response as the trace shows it. Error text written by the store (JSON-RPC error messages and
  * data, tool error content, UCP message content) is free-form and can't be reliably redacted, so
- * it is omitted; codes and the shape stay visible.
+ * it is omitted; codes and the shape stay visible. Text content gets the same policy whether or
+ * not `isError` is set: JSON text is shown as its parsed structure with messages omitted (so it is
+ * redacted like any object), and anything else is summarized, never echoed.
  */
 export function traceView(json: unknown): unknown {
   if (!isObj(json)) return json;
@@ -413,18 +472,39 @@ export function traceView(json: unknown): unknown {
   if (isObj(json.error)) out.error = { code: typeof json.error.code === "number" ? json.error.code : null, message: OMITTED };
   if (isObj(json.result)) {
     const result: Json = { ...json.result };
-    if (result.isError === true && Array.isArray(result.content)) result.content = result.content.map((c) => (isObj(c) ? { type: c.type, text: OMITTED } : OMITTED));
+    if (Array.isArray(result.content)) result.content = result.content.slice(0, 20).map(contentView);
     if (isObj(result.structuredContent)) result.structuredContent = omitUcpMessages(result.structuredContent);
     out.result = result;
   }
   return out;
 }
 
+function contentView(c: unknown): unknown {
+  if (!isObj(c)) return OMITTED;
+  const type = c.type === "text" || c.type === "resource" || c.type === "image" ? c.type : "other";
+  if (!isStr(c.text)) return { type };
+  const parsed = parseBoundedJson(c.text);
+  if (parsed.ok && isObj(parsed.value)) return { type, text: "[JSON, shown parsed below]", parsed: omitUcpMessages(withoutErrorText(parsed.value)) };
+  return { type, text: `[omitted: ${c.text.length} characters of text from the store]` };
+}
+
+/** An embedded JSON-RPC-style `error` keeps its code only. */
+function withoutErrorText(data: Json): Json {
+  return isObj(data.error) ? { ...data, error: { code: typeof data.error.code === "number" || isStr(data.error.code) ? data.error.code : null, message: OMITTED } } : data;
+}
+
 const OMITTED = "[omitted: text from the store]";
 
+/**
+ * Catalog content as the trace shows it: UCP message content omitted, and products summarized,
+ * because their values (titles, ids, barcodes) reach the page only through validated listings.
+ */
 function omitUcpMessages(data: Json): Json {
-  if (!Array.isArray(data.messages)) return data;
-  return { ...data, messages: data.messages.map((m) => (isObj(m) ? { ...(isStr(m.code) ? { code: m.code } : {}), ...(isStr(m.type) ? { type: m.type } : {}), content: OMITTED } : OMITTED)) };
+  const out: Json = { ...data };
+  if (Array.isArray(data.messages))
+    out.messages = data.messages.slice(0, 20).map((m) => (isObj(m) ? { ...(isStr(m.code) && /^[A-Za-z0-9_.-]{1,64}$/.test(m.code) ? { code: m.code } : {}), ...(isStr(m.type) && /^[a-z_]{1,32}$/.test(m.type) ? { type: m.type } : {}), content: OMITTED } : OMITTED));
+  if (Array.isArray(data.products)) out.products = `[${data.products.length} product${data.products.length === 1 ? "" : "s"}, shown as listings]`;
+  return out;
 }
 
 /** JSON, or the last `data:` event of a Streamable HTTP SSE response. */
@@ -478,9 +558,11 @@ function money(v: unknown): { amount: number; currency: string | null } | null {
   return amount == null ? null : { amount, currency: isStr(v.currency) ? v.currency : null };
 }
 
-function descText(d: unknown): string {
-  if (isStr(d)) return d;
-  if (isObj(d)) return [d.plain, d.text, d.html, d.markdown].filter(isStr).join(" ").replace(/<[^>]+>/g, " ");
+/** Description text: each field is cut to its cap before fields are joined and HTML is stripped. */
+export function descText(d: unknown): string {
+  const cap = (s: string) => sliceUnits(s, CATALOG_LIMITS.descriptionFieldChars);
+  if (isStr(d)) return sliceUnits(cap(d).replace(/<[^>]+>/g, " "), CATALOG_LIMITS.descriptionChars);
+  if (isObj(d)) return sliceUnits([d.plain, d.text, d.html, d.markdown].filter(isStr).map(cap).join(" ").replace(/<[^>]+>/g, " "), CATALOG_LIMITS.descriptionChars);
   return "";
 }
 
@@ -529,7 +611,7 @@ export function toListings(data: Json, store: string, storeName: string, query: 
     // Relevance: every word of the search must be in the title. Stores' search is broad; Relay is strict.
     const titleWords = new Set(words(title));
     if (!wanted.every((w) => titleWords.has(w))) continue;
-    const description = descText(p.description).slice(0, L.descriptionChars);
+    const description = descText(p.description);
     const media = Array.isArray(p.media) ? p.media.slice(0, L.media).filter(isObj) : [];
     const image = media.find((m) => isStr(m.url))?.url as string | undefined;
     const productType = isStr(p.product_type) ? p.product_type.slice(0, 100) : "";
@@ -553,20 +635,20 @@ export function toListings(data: Json, store: string, storeName: string, query: 
       const missed: string[] = [];
       if (query.minGrade) (grade ? matched : missed).push(grade ? `${grade} (wanted ${query.minGrade} or better)` : `grade (wanted ${query.minGrade} or better)`);
       for (const h of query.hints) (HINT_WORDS[h]!.test(named) || HINT_IN_DESCRIPTION[h]?.test(description) ? matched : missed).push(h);
-      const barcodes = Array.isArray(v.barcodes) ? v.barcodes.slice(0, L.barcodes).map((b) => (isObj(b) ? (b.value ?? b.code ?? b.barcode) : b)).filter(isStr).map((b) => b.slice(0, 32)) : [];
+      const barcodes = Array.isArray(v.barcodes) ? v.barcodes.slice(0, L.barcodes).map((b) => gtin(isObj(b) ? (b.value ?? b.code ?? b.barcode) : b)).filter((b): b is string => b !== null) : [];
       const listing: Listing = {
         store,
         storeName,
-        productId: isStr(p.id) ? sanitizeText(p.id, 200) : "",
-        variantId: isStr(v.id) ? sanitizeText(v.id, 200) : null,
+        productId: identifier(p.id) ?? "",
+        variantId: identifier(v.id),
         title,
         variantTitle,
         priceMinor: price && price.amount > 0 ? price.amount : null,
-        currency: price?.currency ? sanitizeText(price.currency, 8) : null,
+        currency: price?.currency && /^[A-Z]{3}$/.test(price.currency) ? price.currency : null,
         available: isObj(v.availability) && typeof v.availability.available === "boolean" ? v.availability.available : null,
         url: safeLink(isStr(v.url) ? v.url : isStr(p.url) ? p.url : null),
         image: safeLink(image ?? null),
-        sku: isStr(v.sku) ? sanitizeText(v.sku, 64) : null,
+        sku: isStr(v.sku) && /^[A-Za-z0-9._/ -]{1,64}$/.test(v.sku) ? v.sku : null,
         barcodes,
         grade,
         matched,
@@ -585,6 +667,27 @@ export function toListings(data: Json, store: string, storeName: string, query: 
   return out;
 }
 
+/** True when a catalog response holds more products or variants than Relay processes. */
+function catalogCapped(data: Json): boolean {
+  const products = Array.isArray(data.products) ? data.products : [];
+  return products.length > CATALOG_LIMITS.products || products.slice(0, CATALOG_LIMITS.products).some((p) => isObj(p) && Array.isArray(p.variants) && p.variants.length > CATALOG_LIMITS.variantsPerProduct);
+}
+
+/**
+ * A barcode in a supported GTIN form (8, 12, 13, or 14 digits, spaces and hyphens allowed between
+ * digits), as its digits. Anything else is left out, never cut down to fit.
+ */
+export function gtin(v: unknown): string | null {
+  if (!isStr(v) || v.length > 32) return null;
+  const digits = v.trim().replace(/[ -]/g, "");
+  return /^(\d{8}|\d{12,14})$/.test(digits) ? digits : null;
+}
+
+/** A product or variant id in the plain forms catalogs use (such as gid://shop/Product/1); anything else is left out. */
+function identifier(v: unknown): string | null {
+  return isStr(v) && /^[A-Za-z0-9:/._~-]{1,200}$/.test(v) ? v : null;
+}
+
 /** A product or image link as Relay passes it to the page: HTTPS only, cleaned like any shown URL. */
 function safeLink(u: string | null): string | null {
   if (!u) return null;
@@ -596,15 +699,11 @@ function safeLink(u: string | null): string | null {
   return displayUrl(u);
 }
 
-function shorten(t: string): string {
-  return t.length > 8000 ? `${t.slice(0, 8000)}\n… (${t.length - 8000} more characters not shown)` : t;
-}
-
 // ---------- Discogs ----------
 
 const DISCOGS_LOOKUPS = 6;
-/** v2: entries from before sanitized caching are never read again. */
-const DISCOGS_CACHE_KEY = "discogs:answers:v2";
+/** v3: entries written before validated identifiers and Unicode-safe titles are never read again. */
+const DISCOGS_CACHE_KEY = "discogs:answers:v3";
 const DISCOGS_GAP_MS = 300;
 /** The only origin that ever receives Relay's Discogs credentials. */
 export const DISCOGS_API_ORIGIN = "https://api.discogs.com";
@@ -616,8 +715,9 @@ export interface DiscogsAuth {
   secret: string;
 }
 
+/** A fallback search link. Malformed text is made well formed first, so encoding it can't throw. */
 export function discogsSearchLink(q: string): string {
-  return `https://www.discogs.com/search/?q=${encodeURIComponent(q)}&type=all&format_exact=Vinyl`;
+  return `https://www.discogs.com/search/?q=${encodeURIComponent(wellFormed(q))}&type=all&format_exact=Vinyl`;
 }
 
 /** "Miles Davis - Kind Of Blue [180 Gram] (Mono)" -> { artist: "Miles Davis", title: "Kind Of Blue" }. */
@@ -645,18 +745,19 @@ async function matchDiscogs(
   fetcher: Fetcher,
   auth: DiscogsAuth | undefined,
   inv: Invocation,
-): Promise<{ enabled: boolean; note: string; exchanges: HttpExchange[] }> {
+): Promise<DiscogsResult> {
   const exchanges: HttpExchange[] = [];
   for (const l of listings) {
     const { artist, title } = splitArtistTitle(l.title);
     l.discogs = { releaseId: null, url: discogsSearchLink(artist ? `${artist} ${title}` : title), title: null, how: "search-link" };
   }
-  if (!auth?.key || !auth.secret) return { enabled: false, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead.", exchanges };
+  if (!auth?.key || !auth.secret) return { enabled: false, complete: true, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead.", exchanges };
 
   // Discogs answers (misses too) are kept for a day in one cache entry, so repeat searches cost Discogs nothing.
-  const cachedAnswers = inv.cacheOp() ? await getJson<Record<string, unknown>>(DISCOGS_CACHE_KEY) : null;
+  const cachedRead = inv.cacheOp() ? await inv.within(getJson<Record<string, unknown>>(DISCOGS_CACHE_KEY)) : null;
   const answers: Record<string, DiscogsMatch | null> = {};
-  for (const [k, v] of Object.entries(cachedAnswers ?? {})) if (v === null || isDiscogsMatch(v)) answers[k] = v;
+  if (cachedRead?.ok && isObj(cachedRead.value))
+    for (const [k, v] of Object.entries(cachedRead.value)) if (k.startsWith(`${DISCOGS_API_ORIGIN}/database/search?`) && (v === null || isDiscogsMatch(v))) answers[k] = v;
   let fresh = false;
   const state = { limited: false, calls: 0, budgetHit: false, redirected: false };
   const seen = new Map<string, DiscogsMatch | null>();
@@ -670,9 +771,12 @@ async function matchDiscogs(
       return m;
     }
     if (state.limited || state.redirected || state.calls >= DISCOGS_LOOKUPS) return null;
-    // Leave room for the cache write at the end.
-    if (inv.used + 2 > inv.limit || inv.expired()) {
+    // Leave room for the cache write at the end. An eligible lookup refused here is planned work
+    // skipped, so it marks the response incomplete (and keeps it out of the response cache).
+    const refused = inv.exhausted(1);
+    if (refused) {
       state.budgetHit = true;
+      inv.curtail(refused);
       return null;
     }
     if (state.calls++ > 0) await new Promise((r) => setTimeout(r, Math.min(DISCOGS_GAP_MS, inv.remainingMs())));
@@ -698,11 +802,12 @@ async function matchDiscogs(
     }
     if (m) l.discogs = m;
   }
-  if (fresh && inv.cacheOp()) await putJson(DISCOGS_CACHE_KEY, answers, 86400);
+  if (fresh && inv.cacheOp()) await inv.within(putJson(DISCOGS_CACHE_KEY, answers, 86400));
   const matched = listings.filter((l) => l.discogs?.releaseId).length;
   const rest = `${listings.length - matched} listing${listings.length - matched === 1 ? "" : "s"} link to a Discogs search instead (matched ${matched})`;
   return {
     enabled: true,
+    complete: !state.budgetHit,
     note: state.redirected
       ? `Discogs answered with a redirect, which Relay doesn't follow with its credentials, so ${rest}.`
       : state.limited
@@ -714,8 +819,17 @@ async function matchDiscogs(
   };
 }
 
+/** A cached match of the shape Relay writes: a positive integer release id and its canonical Discogs URL. */
 function isDiscogsMatch(v: unknown): v is DiscogsMatch {
-  return isObj(v) && (v.releaseId === null || typeof v.releaseId === "number") && isStr(v.url) && (v.title === null || isStr(v.title)) && isStr(v.how);
+  return (
+    isObj(v) &&
+    typeof v.releaseId === "number" &&
+    Number.isSafeInteger(v.releaseId) &&
+    v.releaseId > 0 &&
+    v.url === `https://www.discogs.com/release/${v.releaseId}` &&
+    (v.title === null || (isStr(v.title) && v.title.length <= 301)) &&
+    (v.how === "barcode" || v.how === "title")
+  );
 }
 
 async function discogsFetch(
@@ -742,7 +856,8 @@ async function discogsFetch(
     exchange.error = "Relay only sends its Discogs credentials to the Discogs API.";
     return { ok: false, match: null };
   }
-  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const timeoutMs = inv.timeoutMs(TIMEOUT_MS);
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
     const res = await fetcher(url, {
       method: "GET",
@@ -759,17 +874,19 @@ async function discogsFetch(
     // Workers return the 3xx itself under redirect: "manual". Status 0 (an opaque redirect in other
     // runtimes) and a response that was somehow followed are refused the same way.
     if ((res.status >= 300 && res.status < 400) || res.status === 0 || res.redirected) {
-      await res.body?.cancel().catch(() => {});
+      cancelBody(res.body);
       state.redirected = true;
       exchange.ms = Date.now() - started;
       exchange.error = "Discogs answered with a redirect; Relay doesn't follow it with credentials.";
       return { ok: false, match: null };
     }
     if (res.status === 429) state.limited = true;
-    const read = await readBounded(res, MAX_DISCOGS_BYTES, AbortSignal.any([signal, inv.signal]));
+    const read = await readBounded(res, MAX_DISCOGS_BYTES, { upstream: signal, deadline: inv.signal });
     exchange.ms = Date.now() - started;
     if (!read.ok) {
       exchange.error = read.error.message;
+      exchange.outcome = read.error.kind;
+      if (read.error.kind === "deadline") inv.curtail("deadline");
       return { ok: false, match: null };
     }
     if (!res.ok) {
@@ -791,7 +908,8 @@ async function discogsFetch(
     return { ok: true, match: { releaseId: first.id, url: `https://www.discogs.com/release/${first.id}`, title, how } };
   } catch (err) {
     exchange.ms = Date.now() - started;
-    exchange.error = fetchErrorText(err, TIMEOUT_MS);
+    exchange.error = fetchErrorText(err, timeoutMs);
+    exchange.outcome = outcomeOf(err);
     return { ok: false, match: null };
   }
 }

@@ -1,6 +1,7 @@
 // Field-level checks of a poppy.json document against the pinned 1.0 spec (section 3.1 and
 // the sections it points to). Pure: no network. The inspector adds the checks that need fetches.
 
+import { describeValue, nameOf } from "./redact";
 import { KNOWN_API_TYPES, KNOWN_CONVERSATION_TYPES, KNOWN_EXTENSIONS, parseVersion } from "./spec";
 import type { Channel, Check, Level } from "./types";
 
@@ -37,7 +38,7 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
   // protocol_version (3.1). Compatibility is judged by the inspector (3.4).
   if (!("protocol_version" in doc)) add("version.missing", "fail", "`protocol_version` is required.", "3.1");
   else if (!parseVersion(doc.protocol_version))
-    add("version.format", "fail", `\`protocol_version\` must be "major.minor"; got ${JSON.stringify(doc.protocol_version)}.`, "3.1");
+    add("version.format", "fail", `\`protocol_version\` must be "major.minor"; got ${describeValue(doc.protocol_version)}.`, "3.1");
 
   // organization (3.1)
   let organization: DocumentFindings["organization"] = null;
@@ -56,7 +57,7 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
       add(
         "org.domain.mismatch",
         "fail",
-        `\`organization.domain\` is "${org.domain}", but the document was served by "${servedHost}". A Personal Agent must not use a document that names another host.`,
+        `\`organization.domain\` is ${describeValue(org.domain)}, but the document was served by "${servedHost}". A Personal Agent must not use a document that names another host.`,
         "3",
       );
     } else {
@@ -81,7 +82,7 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
       if (!isObj(scopes)) add("auth.scopes.type", "fail", "`auth.scopes` must map scope names to descriptions.", "3.1");
       else
         for (const [name, desc] of Object.entries(scopes))
-          if (!isStr(desc)) add("auth.scopes.desc", "fail", `Scope \`${name}\` needs a string description.`, "4.7");
+          if (!isStr(desc)) add("auth.scopes.desc", "fail", `Scope \`${nameOf(name)}\` needs a string description.`, "4.7");
     }
     const hints = auth.scope_hints;
     if ("scope_hints" in auth) {
@@ -89,17 +90,17 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
       else
         for (const [name, hint] of Object.entries(hints)) {
           if (!isObj(hint)) {
-            add("auth.hints.entry", "fail", `Hint for \`${name}\` must be an object.`, "4.7");
+            add("auth.hints.entry", "fail", `Hint for \`${nameOf(name)}\` must be an object.`, "4.7");
             continue;
           }
           if (!("changes" in hint) || !("personal_data" in hint))
-            add("auth.hints.fields", "fail", `Hint for \`${name}\` must include both \`changes\` and \`personal_data\`.`, "4.7");
+            add("auth.hints.fields", "fail", `Hint for \`${nameOf(name)}\` must include both \`changes\` and \`personal_data\`.`, "4.7");
           if ("changes" in hint && !["none", "reversible", "irreversible"].includes(hint.changes as string))
-            add("auth.hints.changes", "warn", `Hint for \`${name}\` has \`changes\` ${JSON.stringify(hint.changes)}; a Personal Agent treats it as "irreversible".`, "4.7");
+            add("auth.hints.changes", "warn", `Hint for \`${nameOf(name)}\` has \`changes\` ${describeValue(hint.changes)}; a Personal Agent treats it as "irreversible".`, "4.7");
           if ("personal_data" in hint && typeof hint.personal_data !== "boolean")
-            add("auth.hints.personal", "fail", `Hint for \`${name}\`: \`personal_data\` must be true or false.`, "4.7");
+            add("auth.hints.personal", "fail", `Hint for \`${nameOf(name)}\`: \`personal_data\` must be true or false.`, "4.7");
           if (hint.changes === "irreversible")
-            add("auth.hints.irreversible", "info", `Scope \`${name}\` is marked irreversible${hint.personal_data === true ? " and touches personal data" : ""}. A Personal Agent should ask the User before requesting it.`, "4.7");
+            add("auth.hints.irreversible", "info", `Scope \`${nameOf(name)}\` is marked irreversible${hint.personal_data === true ? " and touches personal data" : ""}. A Personal Agent should ask the User before requesting it.`, "4.7");
         }
     }
   }
@@ -125,11 +126,11 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
             "8.1",
           );
         if ("access" in p && !["session", "signed_in"].includes(p.access as string))
-          add("agent.access", "warn", `\`${where}.access\` is ${JSON.stringify(p.access)}; unknown values are ignored.`, "3.2");
+          add("agent.access", "warn", `\`${where}.access\` is ${describeValue(p.access)}; unknown values are ignored.`, "3.2");
         const known = KNOWN_CONVERSATION_TYPES.includes(type);
         if (type === "ucp" && !("ucp" in extensions))
           add("agent.ucp.ext", "fail", "A `ucp` conversation entry requires the `ucp` extension in `extensions`.", "UCP 5");
-        if (type && !known) add("agent.type.unknown", "info", `Conversation type \`${type}\` isn't defined by 1.0 or its extensions; a Personal Agent skips it.`, "8.1");
+        if (type && !known) add("agent.type.unknown", "info", `Conversation type \`${nameOf(type)}\` isn't defined by 1.0 or its extensions; a Personal Agent skips it.`, "8.1");
         channels.push({
           kind: "conversation",
           type: type || "(none)",
@@ -154,7 +155,7 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
         if (!isHttpsUrl(a.url)) add("apis.url", "fail", `\`${where}.url\` must be an HTTPS URL.`, "3");
         if (!isStr(a.description)) add("apis.description", "warn", `\`${where}\` has no \`description\` to help a Personal Agent pick it.`, "3.1");
         const known = KNOWN_API_TYPES.includes(type);
-        if (type && !known) add("apis.type.unknown", "info", `API type \`${type}\` isn't defined by 1.0; a Personal Agent skips it.`, "7");
+        if (type && !known) add("apis.type.unknown", "info", `API type \`${nameOf(type)}\` isn't defined by 1.0; a Personal Agent skips it.`, "7");
         channels.push({
           kind: "api",
           type: type || "(none)",
@@ -212,16 +213,16 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
       for (const [name, entries] of Object.entries(doc.extensions)) {
         const plain = !name.includes("/");
         if (plain && !(name in KNOWN_EXTENSIONS))
-          add("ext.reserved", "warn", `\`${name}\` is a plain name, which is reserved for extensions defined with the protocol, and 1.0 defines no such extension.`, "3.3");
+          add("ext.reserved", "warn", `\`${nameOf(name)}\` is a plain name, which is reserved for extensions defined with the protocol, and 1.0 defines no such extension.`, "3.3");
         if (!plain && !/^[a-z0-9-]+(\.[a-z0-9-]+)+\//i.test(name))
-          add("ext.name", "warn", `\`${name}\` should start with a domain its author controls.`, "3.3");
+          add("ext.name", "warn", `\`${nameOf(name)}\` should start with a domain its author controls.`, "3.3");
         if (!Array.isArray(entries) || entries.length === 0) {
-          add("ext.entries", "fail", `\`extensions.${name}\` must be a list with an entry for each version.`, "3.3");
+          add("ext.entries", "fail", `\`extensions.${nameOf(name)}\` must be a list with an entry for each version.`, "3.3");
           continue;
         }
         const versions: string[] = [];
         entries.forEach((e) => {
-          if (!isObj(e) || !isStr(e.version)) add("ext.version", "fail", `Each \`extensions.${name}\` entry needs a string \`version\`.`, "3.3");
+          if (!isObj(e) || !isStr(e.version)) add("ext.version", "fail", `Each \`extensions.${nameOf(name)}\` entry needs a string \`version\`.`, "3.3");
           else versions.push(e.version);
         });
         const knownVersions = KNOWN_EXTENSIONS[name];
@@ -230,7 +231,7 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
           kind: "extension",
           type: name,
           known,
-          note: `v${versions.join(", v") || "?"}${knownVersions && !known ? ` (1.0 defines v${knownVersions.join(", v")})` : ""}`,
+          note: `v${versions.slice(0, 10).map(nameOf).join(", v") || "?"}${knownVersions && !known ? ` (1.0 defines v${knownVersions.join(", v")})` : ""}`,
         });
       }
   }
@@ -241,10 +242,10 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
     if (!isObj(sv)) add("sv.type", "fail", "`supported_versions` must map versions to document URLs.", "3.4");
     else
       for (const [v, url] of Object.entries(sv)) {
-        if (!parseVersion(v)) add("sv.key", "fail", `\`supported_versions\` key ${JSON.stringify(v)} isn't "major.minor".`, "3.4");
-        if (!isHttpsUrl(url)) add("sv.https", "fail", `\`supported_versions["${v}"]\` must be an HTTPS URL.`, "3.4");
+        if (!parseVersion(v)) add("sv.key", "fail", `\`supported_versions\` key ${describeValue(v)} isn't "major.minor".`, "3.4");
+        if (!isHttpsUrl(url)) add("sv.https", "fail", `\`supported_versions["${nameOf(v)}"]\` must be an HTTPS URL.`, "3.4");
         else if (servedDomain(new URL(url)).toLowerCase() !== servedHost.toLowerCase())
-          add("sv.host", "fail", `\`supported_versions["${v}"]\` is on another host; a Personal Agent must not use it.`, "3.4");
+          add("sv.host", "fail", `\`supported_versions["${nameOf(v)}"]\` is on another host; a Personal Agent must not use it.`, "3.4");
       }
   }
 
@@ -259,6 +260,7 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
 function findHttpUrls(value: unknown, path = ""): string[] {
   if (isStr(value)) return /^http:\/\//i.test(value) ? [path || "(root)"] : [];
   if (Array.isArray(value)) return value.flatMap((v, i) => findHttpUrls(v, `${path}[${i}]`));
-  if (isObj(value)) return Object.entries(value).flatMap(([k, v]) => findHttpUrls(v, path ? `${path}.${k}` : k));
+  // Keys name the path in a message, so unusual ones are shown as a placeholder.
+  if (isObj(value)) return Object.entries(value).flatMap(([k, v]) => findHttpUrls(v, path ? `${path}.${nameOf(k)}` : nameOf(k)));
   return [];
 }

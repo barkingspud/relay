@@ -167,6 +167,7 @@ function render(r) {
   wrap.append(el("div", { class: "panel verdict " + r.verdict },
     el("h2", { text: VERDICT[r.verdict] || r.verdict }),
     el("p", {}, rich(r.headline)),
+    r.coverage && !r.coverage.complete ? el("p", { class: "ref", text: "Partial: this request hit Relay's limits before the inspection was finished." }) : null,
   ));
   if (r.verdict === "error") return wrap;
   const grid = el("div", { class: "grid" });
@@ -265,7 +266,7 @@ function renderSearch(r) {
     el("h2", { text: r.listings.length + " listing" + (r.listings.length === 1 ? "" : "s") + " from " + ok + " of " + r.stores.length + " stores" }),
     el("p", { text: parsed }),
     el("p", { class: "ref", text: r.discogs.note }),
-    r.coverage && !r.coverage.complete ? el("p", { class: "ref", text: "Partial: " + r.coverage.storesIncomplete + " store" + (r.coverage.storesIncomplete === 1 ? " wasn't" : "s weren't") + " searched because this request hit Relay's limits." }) : null));
+    r.coverage && !r.coverage.complete ? el("p", { class: "ref", text: "Partial: " + ([r.coverage.storesIncomplete ? r.coverage.storesIncomplete + " store" + (r.coverage.storesIncomplete === 1 ? " wasn't" : "s weren't") + " searched" : null, r.coverage.enrichmentIncomplete ? "some Discogs lookups weren't made" : null].filter(Boolean).join(", and ") || "some planned work wasn't finished") + " because this request hit Relay's limits." }) : null));
   if (r.listings.length) {
     const ul = el("ul", { class: "results" });
     for (const l of r.listings) {

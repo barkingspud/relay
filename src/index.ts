@@ -1,5 +1,5 @@
-import { inspect } from "./inspect";
-import { Invocation } from "./limits";
+import { inspect, inspectWithRouting } from "./inspect";
+import { cancelBody, Invocation } from "./limits";
 import { normalizeHost } from "./net";
 import { PAGE_HTML } from "./page";
 import { runSample, SAMPLE_DOMAINS } from "./sample";
@@ -19,66 +19,87 @@ const CACHE_SECONDS = 300;
  * synthetic origin, so responses cached by earlier versions (keyed by the raw request URL) are never
  * looked up again.
  */
-const CACHE_ORIGIN = "https://response-cache.relay.internal/v3";
+const CACHE_ORIGIN = "https://response-cache.relay.internal/v4";
+/** Set on every response Relay stores; a cached response without it is never served. */
+const COMPLETE_HEADER = "x-relay-complete";
 /** Routes that start outbound work. HEAD on them is refused rather than doing that work. */
 const WORK_ROUTES = new Set(["/api/inspect", "/api/search", "/api/sample"]);
 
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    const head = request.method === "HEAD";
-    if (request.method !== "GET" && !head) return json({ error: "method_not_allowed" }, 405, { allow: "GET, HEAD" });
-    if (head && WORK_ROUTES.has(url.pathname)) return new Response(null, { status: 405, headers: { allow: "GET", "cache-control": "no-store" } });
+export interface HandlerOptions {
+  /** Makes the invocation for each request. Tests pass short deadlines or small budgets; the Worker uses the defaults. */
+  invocation?: () => Invocation;
+}
 
-    if (url.pathname === "/") {
-      return new Response(PAGE_HTML, {
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "content-security-policy": "default-src 'none'; script-src 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'unsafe-inline'; connect-src 'self' https://cloudflareinsights.com; img-src 'self' data: https:; base-uri 'none'; form-action 'self'",
-          "x-content-type-options": "nosniff",
-          "referrer-policy": "no-referrer",
-        },
-      });
-    }
+/** The Worker's request handler. The default export uses the default limits. */
+export function createHandler(opts: HandlerOptions = {}) {
+  const newInvocation = opts.invocation ?? (() => new Invocation());
+  return { fetch: (request: Request, env: Env, ctx: ExecutionContext) => handle(request, env, ctx, newInvocation) };
+}
 
-    if (url.pathname === "/api/inspect") {
-      const fallback04 = url.searchParams.get("fallback") === "0.4";
-      const norm = normalizeHost(url.searchParams.get("domain") ?? "");
-      const inv = new Invocation();
-      // Invalid input does no outbound work, so it isn't cached either.
-      if ("error" in norm) return json(await inspect(url.searchParams.get("domain") ?? "", fetch, new Date(), { fallback04, invocation: inv }), 200, { "cache-control": "no-store" });
-      const key = cacheKey(url, "inspect", { domain: norm.host, fallback: fallback04 ? "0.4" : "" });
-      return cached(key, inv, ctx, async () => json(await inspect(norm.host, fetch, new Date(), { fallback04, invocation: inv })));
-    }
+export default createHandler();
 
-    if (url.pathname === "/api/sample") {
-      const inv = new Invocation();
-      return cached(cacheKey(url, "sample", {}), inv, ctx, async () => json(await runSample(fetch, SAMPLE_DOMAINS, new Date(), inv)));
-    }
+async function handle(request: Request, env: Env, ctx: ExecutionContext, newInvocation: () => Invocation): Promise<Response> {
+  const url = new URL(request.url);
+  const head = request.method === "HEAD";
+  if (request.method !== "GET" && !head) return json({ error: "method_not_allowed" }, 405, { allow: "GET, HEAD" });
+  if (head && WORK_ROUTES.has(url.pathname)) return new Response(null, { status: 405, headers: { allow: "GET", "cache-control": "no-store" } });
 
-    if (url.pathname === "/api/search") {
-      const q = (url.searchParams.get("q") ?? "").trim().replace(/\s+/g, " ").slice(0, 200);
-      if (!q) return json({ error: "missing_query", hint: "Try /api/search?q=Aja original US VG+ under $40" }, 400);
-      const listed = (url.searchParams.get("stores") ?? "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 100);
-      const { stores, invalid } = listed.length ? canonicalStores(listed, MAX_STORES) : { stores: canonicalStores(SAMPLE_DOMAINS, MAX_STORES).stores, invalid: 0 };
-      const inv = new Invocation();
-      const key = cacheKey(url, "search", { q, stores: stores.join(","), invalid: String(invalid) });
-      const discogs = env.DISCOGS_CONSUMER_KEY && env.DISCOGS_CONSUMER_SECRET ? { key: env.DISCOGS_CONSUMER_KEY, secret: env.DISCOGS_CONSUMER_SECRET } : undefined;
-      return cached(key, inv, ctx, async () => {
-        const r = await searchStores(q, stores, { profileUrl: `${url.origin}/ucp/profile.json`, discogs, invocation: inv });
-        return json({ ...r, rejectedStores: invalid });
-      });
-    }
+  if (url.pathname === "/") {
+    return new Response(PAGE_HTML, {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": "default-src 'none'; script-src 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'unsafe-inline'; connect-src 'self' https://cloudflareinsights.com; img-src 'self' data: https:; base-uri 'none'; form-action 'self'",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+      },
+    });
+  }
 
-    // Relay's UCP platform profile. UCP asks a platform to name one on every request.
-    if (url.pathname === "/ucp/profile.json") {
-      return json(platformProfile());
-    }
+  if (url.pathname === "/api/inspect") {
+    const fallback04 = url.searchParams.get("fallback") === "0.4";
+    const norm = normalizeHost(url.searchParams.get("domain") ?? "");
+    const inv = newInvocation();
+    // Invalid input does no outbound work, so it isn't cached either.
+    if ("error" in norm) return json(await inspect(url.searchParams.get("domain") ?? "", fetch, new Date(), { fallback04, invocation: inv }), 200, { "cache-control": "no-store" });
+    const key = cacheKey(url, "inspect", { domain: norm.host, fallback: fallback04 ? "0.4" : "" });
+    return cached(key, inv, ctx, async () => {
+      const { report, cut } = await inspectWithRouting(norm.host, fetch, new Date(), { fallback04, invocation: inv });
+      const coverage = inv.coverage();
+      const complete = coverage.complete && !cut;
+      return { body: { ...report, coverage: { ...coverage, complete } }, complete };
+    });
+  }
 
-    if (url.pathname === "/health") return json({ ok: true });
-    return json({ error: "not_found" }, 404);
-  },
-};
+  if (url.pathname === "/api/sample") {
+    const inv = newInvocation();
+    return cached(cacheKey(url, "sample", {}), inv, ctx, async () => {
+      const s = await runSample(fetch, SAMPLE_DOMAINS, new Date(), inv);
+      return { body: s, complete: s.coverage.complete };
+    });
+  }
+
+  if (url.pathname === "/api/search") {
+    const q = (url.searchParams.get("q") ?? "").trim().replace(/\s+/g, " ").slice(0, 200);
+    if (!q) return json({ error: "missing_query", hint: "Try /api/search?q=Aja original US VG+ under $40" }, 400);
+    const listed = (url.searchParams.get("stores") ?? "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 100);
+    const { stores, invalid } = listed.length ? canonicalStores(listed, MAX_STORES) : { stores: canonicalStores(SAMPLE_DOMAINS, MAX_STORES).stores, invalid: 0 };
+    const inv = newInvocation();
+    const key = cacheKey(url, "search", { q, stores: stores.join(","), invalid: String(invalid) });
+    const discogs = env.DISCOGS_CONSUMER_KEY && env.DISCOGS_CONSUMER_SECRET ? { key: env.DISCOGS_CONSUMER_KEY, secret: env.DISCOGS_CONSUMER_SECRET } : undefined;
+    return cached(key, inv, ctx, async () => {
+      const r = await searchStores(q, stores, { profileUrl: `${url.origin}/ucp/profile.json`, discogs, invocation: inv });
+      return { body: { ...r, rejectedStores: invalid }, complete: r.coverage.complete };
+    });
+  }
+
+  // Relay's UCP platform profile. UCP asks a platform to name one on every request.
+  if (url.pathname === "/ucp/profile.json") {
+    return json(platformProfile());
+  }
+
+  if (url.pathname === "/health") return json({ ok: true });
+  return json({ error: "not_found" }, 404);
+}
 
 function json(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body, null, 2), {
@@ -105,16 +126,33 @@ export function cacheKey(url: URL, route: string, params: Record<string, string>
 
 /**
  * Cache results for a few minutes, so a busy demo doesn't hammer the stores it inspects. The
- * cache read and write count against the request's budget like any other outbound operation.
- * Only complete responses are stored, so a result cut short by a limit is retried next time.
+ * cache read and write count against the request's budget like any other outbound operation, and
+ * neither is waited for longer than the request has left. `make` returns the body and whether it
+ * is complete; that one result decides the response's Cache-Control and whether it is stored.
+ * An incomplete response is `no-store` everywhere, including shared HTTP caches. A cached body's
+ * `coverage` describes the run that produced it; `x-relay-cache` says whether this was a hit.
  */
-async function cached(key: Request, inv: Invocation, ctx: ExecutionContext, make: () => Promise<Response>): Promise<Response> {
+async function cached(key: Request, inv: Invocation, ctx: ExecutionContext, make: () => Promise<{ body: unknown; complete: boolean }>): Promise<Response> {
   const cache = (globalThis as unknown as { caches?: { default: Cache } }).caches?.default;
   if (cache && inv.cacheOp()) {
-    const hit = await cache.match(key);
-    if (hit) return hit;
+    const read = await inv.within(cache.match(key));
+    const hit = read.ok ? read.value : undefined;
+    if (hit) {
+      // Only responses this version stored as complete are served.
+      if (hit.status === 200 && hit.headers.get(COMPLETE_HEADER) === "1") {
+        const served = new Response(hit.body, hit);
+        served.headers.set("x-relay-cache", "hit");
+        return served;
+      }
+      cancelBody(hit.body);
+    }
   }
-  const res = await make();
-  if (cache && res.ok && inv.stoppedBy === null && inv.cacheOp()) ctx.waitUntil(cache.put(key, res.clone()));
+  const { body, complete } = await make();
+  const res = json(body, 200, { "x-relay-cache": "miss", ...(complete ? {} : { "cache-control": "no-store" }) });
+  if (cache && complete && inv.cacheOp()) {
+    const stored = new Response(res.clone().body, res);
+    stored.headers.set(COMPLETE_HEADER, "1");
+    ctx.waitUntil(inv.within(cache.put(key, stored)));
+  }
   return res;
 }

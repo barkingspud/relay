@@ -23,9 +23,10 @@ const searchRoutes = (): Record<string, Route> => ({ ...PLATFORM_ROUTES, [MCP]: 
 
 // ---------- doubles ----------
 
-/** An in-memory Cache API: counts every operation and keeps every payload written. */
+/** An in-memory Cache API: counts every operation and keeps every payload written, with its headers as the real one does. */
 class FakeCache {
   store = new Map<string, string>();
+  headers = new Map<string, [string, string][]>();
   ops = 0;
   matched: string[] = [];
   puts: { key: string; body: string }[] = [];
@@ -33,13 +34,14 @@ class FakeCache {
     this.ops++;
     this.matched.push(req.url);
     const body = this.store.get(req.url);
-    return body === undefined ? undefined : new Response(body, { headers: { "content-type": "application/json" } });
+    return body === undefined ? undefined : new Response(body, { headers: this.headers.get(req.url) ?? { "content-type": "application/json" } });
   }
   async put(req: Request, res: Response): Promise<void> {
     this.ops++;
     const body = await res.text();
     this.puts.push({ key: req.url, body });
     this.store.set(req.url, body);
+    this.headers.set(req.url, [...res.headers.entries()]);
   }
 }
 
@@ -186,13 +188,24 @@ describe("one destination policy for every outbound request", () => {
     const net = fakeNet(searchRoutes());
     await searchStores("Aja", [STORE], { fetcher: net, profileUrl: PROFILE });
     const entry = cache.puts.find((p) => p.key.includes("discovery"))!;
+    // A cached endpoint with credentials in it isn't a valid record: it is never used, and the store is rediscovered.
     const poisoned = JSON.parse(entry.body);
     poisoned[STORE].mcpEndpoint = "https://user:pw@evil.example/mcp";
     cache.store.set(entry.key, JSON.stringify(poisoned));
     const net2 = fakeNet(searchRoutes());
     const r = await searchStores("Aja", [STORE], { fetcher: net2, profileUrl: PROFILE });
     expect(net2.calls.some((c) => c.url.includes("evil.example"))).toBe(false);
-    expect(r.stores[0]!.status).toBe("no-ucp");
+    expect(net2.calls.some((c) => c.url.endsWith("/.well-known/poppy.json"))).toBe(true);
+    expect(r.stores[0]!.status).toBe("ok");
+    // A cached endpoint that is well formed but refused by the policy is checked again on use and never contacted.
+    const blocked = JSON.parse(entry.body);
+    blocked[STORE].mcpEndpoint = "https://10.0.0.7/mcp";
+    cache.store.set(entry.key, JSON.stringify(blocked));
+    const net3 = fakeNet(searchRoutes());
+    const r3 = await searchStores("Aja", [STORE], { fetcher: net3, profileUrl: PROFILE });
+    expect(net3.calls.some((c) => c.url.includes("10.0.0.7"))).toBe(false);
+    expect(net3.calls.some((c) => c.url.endsWith("/.well-known/poppy.json"))).toBe(false);
+    expect(r3.stores[0]!.status).toBe("no-ucp");
   });
 });
 

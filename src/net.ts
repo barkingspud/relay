@@ -1,7 +1,7 @@
 // Fetching public discovery URLs: HTTPS only, no private addresses, nothing sent but a GET.
 
-import { isLimitError, parseBoundedJson, readBounded } from "./limits";
-import { displayUrl, redactText } from "./redact";
+import { cancelBody, type Invocation, isLimitError, outcomeOf, parseBoundedJson, readBounded } from "./limits";
+import { boundedJson, displayUrl, headerView, MAX_SHOWN_BODY, redactValue } from "./redact";
 import type { Fetcher, HttpExchange } from "./types";
 
 export const USER_AGENT = "RunoutRelay/0.1 (+https://github.com/barkingspud/relay)";
@@ -77,10 +77,14 @@ export interface Fetched {
   text: string | null;
 }
 
-/** One GET, never following redirects itself. The caller decides what a redirect means. */
-export async function getOnce(fetcher: Fetcher, url: string): Promise<Fetched> {
+/**
+ * One GET, never following redirects itself. The caller decides what a redirect means. With an
+ * invocation, a body read cut off by its deadline is told apart from this request's own timeout.
+ */
+export async function getOnce(fetcher: Fetcher, url: string, inv?: Invocation): Promise<Fetched> {
   const started = Date.now();
-  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const timeoutMs = inv ? inv.timeoutMs(TIMEOUT_MS) : TIMEOUT_MS;
+  const signal = AbortSignal.timeout(timeoutMs);
   const exchange: HttpExchange = { method: "GET", url: displayUrl(url), status: null, headers: {}, ms: 0 };
   try {
     const response = await fetcher(url, {
@@ -92,28 +96,31 @@ export async function getOnce(fetcher: Fetcher, url: string): Promise<Fetched> {
     exchange.status = response.status;
     for (const name of KEPT_HEADERS) {
       const value = response.headers.get(name);
-      if (value) exchange.headers[name] = name === "location" ? displayLocation(value, url) : value;
+      if (value) exchange.headers[name] = name === "location" ? displayLocation(value, url) : headerView(name, value);
     }
     let text: string | null = null;
     if (response.status < 300 || response.status >= 400) {
-      const body = await readBounded(response, MAX_DISCOVERY_BYTES, signal);
+      const body = await readBounded(response, MAX_DISCOVERY_BYTES, { upstream: signal, deadline: inv?.signal });
       if (!body.ok) {
         // An oversized or unreadable body is a failed fetch, never a partial document.
         exchange.error = body.error.message;
+        exchange.outcome = body.error.kind;
+        if (body.error.kind === "deadline") inv?.curtail("deadline");
         exchange.ms = Date.now() - started;
         return { exchange, response: null, text: null };
       }
       text = body.text;
       // Error pages are free-form upstream text; the status says what Relay needs.
-      exchange.body = response.status >= 400 ? `[not shown: HTTP ${response.status} response body]` : shorten(redactText(prettyIfJson(text)));
+      exchange.body = response.status >= 400 ? `[not shown: HTTP ${response.status} response body]` : showBody(text);
     } else {
-      await response.body?.cancel().catch(() => {});
+      cancelBody(response.body);
     }
     exchange.ms = Date.now() - started;
     return { exchange, response, text };
   } catch (err) {
     exchange.ms = Date.now() - started;
-    exchange.error = fetchErrorText(err, TIMEOUT_MS);
+    exchange.error = fetchErrorText(err, timeoutMs);
+    exchange.outcome = outcomeOf(err);
     return { exchange, response: null, text: null };
   }
 }
@@ -135,17 +142,17 @@ export function fetchErrorText(err: unknown, timeoutMs: number): string {
   return "Network error";
 }
 
-function prettyIfJson(text: string): string {
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
-}
-
-function shorten(text: string): string {
-  if (text.length <= SHOWN_BODY_CHARS) return text;
-  return `${text.slice(0, SHOWN_BODY_CHARS)}\n… (${text.length - SHOWN_BODY_CHARS} more characters not shown)`;
+/**
+ * A discovery body as the trace shows it. JSON within the depth limit is redacted structurally and
+ * formatted up to a fixed size; nothing is formatted or redacted before the depth check. Anything
+ * else (not JSON, or nested too deeply) is summarized, never echoed.
+ */
+function showBody(text: string): string {
+  const parsed = parseBoundedJson(text);
+  if (parsed.ok) return boundedJson(redactValue(parsed.value), Math.min(SHOWN_BODY_CHARS, MAX_SHOWN_BODY));
+  return parsed.reason === "too-deep"
+    ? `[not shown: JSON nested more deeply than Relay reads (${text.length} characters)]`
+    : `[not shown: ${text.length} characters that aren't JSON]`;
 }
 
 export function parseJsonObject(text: string | null): Record<string, unknown> | null {

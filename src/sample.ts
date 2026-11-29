@@ -36,9 +36,11 @@ export interface SampleSummary {
 export async function runSample(fetcher: Fetcher = fetch, domains = SAMPLE_DOMAINS, now = new Date(), invocation = new Invocation()): Promise<SampleSummary> {
   // A few domains at a time, all against one shared budget and deadline.
   const results = await mapLimit(domains, STORE_CONCURRENCY, (d) => inspectWithRouting(d, fetcher, now, { invocation }));
-  const complete = results.filter((r) => !r.cut).map((r) => r.report);
-  const incomplete = results.length - complete.length;
-  return { ...summarize(complete, now, results.length), coverage: { ...invocation.coverage(), domainsIncomplete: incomplete } };
+  const inspected = results.filter((r) => !r.cut).map((r) => r.report);
+  const incomplete = results.length - inspected.length;
+  const coverage = invocation.coverage();
+  // A domain left out of the tally always makes the sample incomplete, whatever else happened.
+  return { ...summarize(inspected, now, results.length), coverage: { ...coverage, complete: coverage.complete && incomplete === 0, domainsIncomplete: incomplete } };
 }
 
 /** Tally reports. Reports cut short by a limit are left out of the tally and counted in `coverage`. */

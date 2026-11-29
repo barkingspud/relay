@@ -2,9 +2,9 @@
 // Every request is a plain GET to a public discovery URL. Relay sends no Session header,
 // no token, and no credentials, and it never calls an endpoint that acts on anything.
 
-import { Invocation } from "./limits";
+import { Invocation, isCut } from "./limits";
 import { checkDestination, getOnce, normalizeHost, parseJsonObject } from "./net";
-import { displayUrl, sanitizeText } from "./redact";
+import { describeUrl, describeValue, displayUrl, nameOf, publicUrl, sanitizeText } from "./redact";
 import { compatible, DEVICE_GRANT, IMPLEMENTED, LEGACY, parseVersion, SPEC_URL, SPEC_VERSION } from "./spec";
 import type { Channel, Check, Fetcher, Level, Report, SignIn, Step, UcpInfo } from "./types";
 import { isHttpsUrl, servedDomain, validateDocument } from "./validate";
@@ -37,7 +37,11 @@ export interface InspectOptions {
 /** Validated data for making further requests, kept apart from the public report. */
 export interface Routing {
   mcpEndpoint: string | null;
+  /** From the profile's full capability list, before the public report caps it for display. */
+  catalogSearch: boolean;
 }
+
+export const CATALOG_SEARCH = "dev.ucp.shopping.catalog.search";
 
 /** 1.0 rules that 0.4 didn't have. Under the 0.4 fallback they're reported, not failed. */
 const NEW_IN_1_0 = new Set(["agent.description"]);
@@ -59,8 +63,9 @@ export async function inspectWithRouting(
   now: Date = new Date(),
   opts: InspectOptions = {},
 ): Promise<{ report: Report; routing: Routing; cut: boolean }> {
-  const fetcher = (opts.invocation ?? new Invocation()).fetcher(base);
-  const routing: Routing = { mcpEndpoint: null };
+  const inv = opts.invocation ?? new Invocation();
+  const fetcher = inv.fetcher(base);
+  const routing: Routing = { mcpEndpoint: null, catalogSearch: false };
   const report: Report = {
     input: "",
     host: null,
@@ -82,7 +87,8 @@ export async function inspectWithRouting(
   };
   const finish = () => {
     for (const s of report.steps) for (const c of s.checks) report.counts[c.level]++;
-    const cut = report.steps.some((s) => s.exchanges.some((e) => e.error?.startsWith("Relay stopped")));
+    // Cut short means one of this invocation's own limits stopped a request: typed, not read from messages.
+    const cut = report.steps.some((s) => s.exchanges.some((e) => isCut(e.outcome)));
     return { report: sanitizeReport(report), routing, cut };
   };
 
@@ -99,7 +105,7 @@ export async function inspectWithRouting(
   const fetchStep = new StepBuilder("Fetch /.well-known/poppy.json");
   report.steps.push(fetchStep.step);
   let url = new URL(`https://${norm.host}${WELL_KNOWN}`);
-  let fetched = await getOnce(fetcher, url.href);
+  let fetched = await getOnce(fetcher, url.href, inv);
   fetchStep.step.exchanges.push(fetched.exchange);
   for (let hops = 0; fetched.response && fetched.response.status >= 300 && fetched.response.status < 400; hops++) {
     const location = fetched.response.headers.get("location");
@@ -137,24 +143,24 @@ export async function inspectWithRouting(
     }
     fetchStep.add("fetch.redirect", "info", `Redirected to ${displayUrl(next.href)}.`, "3");
     url = next;
-    fetched = await getOnce(fetcher, url.href);
+    fetched = await getOnce(fetcher, url.href, inv);
     fetchStep.step.exchanges.push(fetched.exchange);
   }
 
   if (!fetched.response) {
-    fetchStep.add("fetch.network", "fail", `Couldn't fetch ${url.href}: ${fetched.exchange.error ?? "network error"}.`, "3");
+    fetchStep.add("fetch.network", "fail", `Couldn't fetch ${displayUrl(url.href)}: ${fetched.exchange.error ?? "network error"}.`, "3");
     report.headline = `Couldn't reach ${norm.host}.`;
     return finish();
   }
   const status = fetched.response.status;
   if (status === 404 || status === 410) {
-    fetchStep.add("fetch.notfound", "info", `No document at ${url.href} (HTTP ${status}).`, "3");
+    fetchStep.add("fetch.notfound", "info", `No document at ${displayUrl(url.href)} (HTTP ${status}).`, "3");
     report.verdict = "not-found";
     report.headline = `${norm.host} doesn't publish poppy.json (HTTP ${status}).`;
     return finish();
   }
   if (status !== 200) {
-    fetchStep.add("fetch.status", "fail", `HTTP ${status} from ${url.href}.`, "3");
+    fetchStep.add("fetch.status", "fail", `HTTP ${status} from ${displayUrl(url.href)}.`, "3");
     report.verdict = "not-found";
     report.headline = `${norm.host} answered HTTP ${status} for poppy.json.`;
     return finish();
@@ -163,16 +169,17 @@ export async function inspectWithRouting(
     fetchStep.add(
       "fetch.finalpath",
       "fail",
-      `The last URL is ${url.href}. A Personal Agent uses the document only when the final path is exactly ${WELL_KNOWN} with no query.`,
+      `The last URL is ${displayUrl(url.href)}. A Personal Agent uses the document only when the final path is exactly ${WELL_KNOWN} with no query.`,
       "3",
     );
     report.verdict = "not-usable";
     report.headline = "poppy.json redirects off the well-known path, so it can't speak for the domain.";
     return finish();
   }
-  fetchStep.add("fetch.ok", "pass", `Served over HTTPS at ${url.href}.`, "3");
+  fetchStep.add("fetch.ok", "pass", `Served over HTTPS at ${displayUrl(url.href)}.`, "3");
   const contentType = fetched.response.headers.get("content-type") ?? "";
-  if (!/json/i.test(contentType)) fetchStep.add("fetch.contenttype", "warn", `Content-Type is "${contentType || "none"}", not JSON.`, "3");
+  if (!/json/i.test(contentType))
+    fetchStep.add("fetch.contenttype", "warn", `Content-Type is ${contentType ? describeValue(contentType.split(";")[0]!.trim()) : "missing"}, not JSON.`, "3");
 
   const parsed = parseJsonObject(fetched.text);
   if (!parsed) {
@@ -201,10 +208,12 @@ export async function inspectWithRouting(
     .sort((a, b) => cmp(parseVersion(b.version)!, parseVersion(a.version)!));
   const chosen = usable[0];
   const others = isObj(parsed.supported_versions) ? Object.keys(parsed.supported_versions) : [];
+  const shownOthers = others.filter((v) => parseVersion(v)).slice(0, 20);
+  const hiddenOthers = others.length - shownOthers.length;
   versionStep.add(
     "version.declared",
     "info",
-    `Declares protocol_version ${JSON.stringify(parsed.protocol_version ?? null)}${others.length ? `, and also serves ${others.join(", ")}` : ""}. Relay implements ${SPEC_VERSION}${opts.fallback04 ? ", and 0.4 as a fallback" : ""}.`,
+    `Declares protocol_version ${describeValue(parsed.protocol_version ?? null)}${others.length ? `, and also serves ${[...shownOthers, ...(hiddenOthers ? [`${hiddenOthers} other entr${hiddenOthers === 1 ? "y" : "ies"}`] : [])].join(", ")}` : ""}. Relay implements ${SPEC_VERSION}${opts.fallback04 ? ", and 0.4 as a fallback" : ""}.`,
     "3.4",
   );
   if (!chosen) {
@@ -227,15 +236,15 @@ export async function inspectWithRouting(
       );
     } else versionStep.add("version.ok", "pass", `${chosen.version} is compatible with ${SPEC_VERSION}.`, "3.4");
   } else {
-    const alt = await getOnce(fetcher, chosen.url);
+    const alt = await getOnce(fetcher, chosen.url, inv);
     versionStep.step.exchanges.push(alt.exchange);
     const altDoc = alt.response?.status === 200 ? parseJsonObject(alt.text) : null;
     if (alt.response && alt.response.status >= 300 && alt.response.status < 400) {
       versionStep.add("version.alt.redirect", "fail", `The ${chosen.version} document redirects; a Personal Agent must not follow it.`, "3.4");
     } else if (!altDoc) {
-      versionStep.add("version.alt.fetch", "fail", `Couldn't load the ${chosen.version} document at ${chosen.url}.`, "3.4");
+      versionStep.add("version.alt.fetch", "fail", `Couldn't load the ${chosen.version} document at ${displayUrl(chosen.url)}.`, "3.4");
     } else if (altDoc.protocol_version !== chosen.version) {
-      versionStep.add("version.alt.mismatch", "fail", `The document listed as ${chosen.version} declares ${JSON.stringify(altDoc.protocol_version)}.`, "3.4");
+      versionStep.add("version.alt.mismatch", "fail", `The document listed as ${chosen.version} declares ${describeValue(altDoc.protocol_version)}.`, "3.4");
     } else {
       if ("supported_versions" in altDoc)
         versionStep.add("version.alt.nested", "warn", `The ${chosen.version} document shouldn't have its own supported_versions.`, "3.4");
@@ -268,14 +277,16 @@ export async function inspectWithRouting(
   const agentEntries = isObj(doc.agent) && Array.isArray(doc.agent.protocols) ? doc.agent.protocols.filter(isObj) : [];
   const { signIn, authMethods } = opts.signedOutOnly
     ? skipIssuer(report, auth)
-    : await findIssuer(fetcher, report, orgDomain, auth, extensions, agentEntries);
+    : await findIssuer(fetcher, inv, report, orgDomain, auth, extensions, agentEntries);
 
   // Step 6: UCP profile, when the Company says it speaks UCP.
   let ucpCapabilities: string[] = [];
   if ("ucp" in extensions || agentEntries.some((p) => p.type === "ucp")) {
-    report.ucp = await checkUcp(fetcher, report, orgDomain, extensions, agentEntries, signIn, authMethods);
+    report.ucp = await checkUcp(fetcher, inv, report, orgDomain, extensions, agentEntries, signIn, authMethods);
     routing.mcpEndpoint = report.ucp?.mcpEndpoint ?? null;
     ucpCapabilities = report.ucp?.capabilities ?? [];
+    // The full list, not the display projection (which keeps the first 100).
+    routing.catalogSearch = ucpCapabilities.includes(CATALOG_SEARCH);
   }
 
   if (advisory) for (const s of report.steps.slice(2)) markAdvisory(s);
@@ -333,6 +344,7 @@ function skipIssuer(report: Report, auth: Json): { signIn: SignIn; authMethods: 
 
 async function findIssuer(
   fetcher: Fetcher,
+  inv: Invocation,
   report: Report,
   domain: string,
   auth: Json,
@@ -345,7 +357,7 @@ async function findIssuer(
   report.steps.push(step.step);
   const resource = `https://${domain}`;
   const prmUrl = `${resource}/.well-known/oauth-protected-resource`;
-  const prm = await getOnce(fetcher, prmUrl);
+  const prm = await getOnce(fetcher, prmUrl, inv);
   step.step.exchanges.push(prm.exchange);
   const wantsSignedIn = agentEntries.some((p) => p.access === "signed_in");
   const scopeCount = isObj(auth.scopes) ? Object.keys(auth.scopes).length : 0;
@@ -372,7 +384,7 @@ async function findIssuer(
     return { signIn, authMethods };
   }
   if (meta.resource !== resource)
-    step.add("issuer.resource", "fail", `\`resource\` is ${JSON.stringify(meta.resource)}; it must be exactly "${resource}".`, "3.2");
+    step.add("issuer.resource", "fail", `\`resource\` is ${describeUrl(meta.resource)}; it must be exactly "${resource}".`, "3.2");
   else step.add("issuer.resource.ok", "pass", `\`resource\` is exactly ${resource}.`, "3.2");
   if (Array.isArray(meta.scopes_supported)) signIn.scopes.push(...meta.scopes_supported.filter(isStr));
 
@@ -386,7 +398,7 @@ async function findIssuer(
   if (servers.length === 1) {
     issuer = servers[0]!;
     if ("issuer" in auth && auth.issuer !== issuer) {
-      step.add("issuer.mismatch", "fail", `\`auth.issuer\` is ${JSON.stringify(auth.issuer)}, but the only authorization server listed is ${issuer}.`, "3.1");
+      step.add("issuer.mismatch", "fail", `\`auth.issuer\` is ${describeUrl(auth.issuer)}, but the only authorization server listed is ${describeUrl(issuer)}.`, "3.1");
       return { signIn, authMethods };
     }
   } else {
@@ -395,16 +407,16 @@ async function findIssuer(
       return { signIn, authMethods };
     }
     if (!servers.includes(auth.issuer)) {
-      step.add("issuer.notlisted", "fail", `\`auth.issuer\` (${auth.issuer}) isn't among the listed authorization servers.`, "3.1");
+      step.add("issuer.notlisted", "fail", `\`auth.issuer\` (${describeUrl(auth.issuer)}) isn't among the listed authorization servers.`, "3.1");
       return { signIn, authMethods };
     }
     issuer = auth.issuer;
   }
   if (!isHttpsUrl(issuer)) {
-    step.add("issuer.https", "fail", `Issuer ${issuer} isn't an HTTPS URL.`, "3");
+    step.add("issuer.https", "fail", `Issuer ${describeValue(issuer)} isn't an HTTPS URL.`, "3");
     return { signIn, authMethods };
   }
-  step.add("issuer.found", "pass", `Issuer: ${issuer}. It is the Company's identifier, so Session audiences and User IDs are scoped to it.`, "3.2");
+  step.add("issuer.found", "pass", `Issuer: ${displayUrl(issuer)}. It is the Company's identifier, so Session audiences and User IDs are scoped to it.`, "3.2");
   if (signIn.disabled) {
     step.add("issuer.disabled", "info", "`auth.disabled` is true: the Company has an issuer but offers Personal Agents no sign-in.", "3.2");
     if (wantsSignedIn) step.add("issuer.disabled.signedin", "fail", "`access: signed_in` can't be combined with `auth.disabled`.", "3.2");
@@ -415,15 +427,15 @@ async function findIssuer(
   const asStep = new StepBuilder("Check the issuer's metadata");
   report.steps.push(asStep.step);
   const asUrl = authServerMetadataUrl(issuer);
-  const as = await getOnce(fetcher, asUrl);
+  const as = await getOnce(fetcher, asUrl, inv);
   asStep.step.exchanges.push(as.exchange);
   const asMeta = as.response?.status === 200 ? parseJsonObject(as.text) : null;
   if (!asMeta) {
-    asStep.add("as.fetch", "fail", `Couldn't load authorization server metadata at ${asUrl} (${as.exchange.error ?? `HTTP ${as.exchange.status}`}). A Personal Agent must not use the document without it.`, "3.2");
+    asStep.add("as.fetch", "fail", `Couldn't load authorization server metadata at ${displayUrl(asUrl)} (${as.exchange.error ?? `HTTP ${as.exchange.status}`}). A Personal Agent must not use the document without it.`, "3.2");
     return { signIn, authMethods };
   }
   if (asMeta.issuer !== issuer) {
-    asStep.add("as.issuer", "fail", `Metadata \`issuer\` is ${JSON.stringify(asMeta.issuer)}; it must match ${issuer} character for character.`, "3.2");
+    asStep.add("as.issuer", "fail", `Metadata \`issuer\` is ${describeUrl(asMeta.issuer)}; it must match ${displayUrl(issuer)} character for character.`, "3.2");
     return { signIn, authMethods };
   }
   asStep.add("as.issuer.ok", "pass", "Metadata `issuer` matches exactly.", "3.2");
@@ -470,12 +482,13 @@ async function findIssuer(
   const described = isObj(auth.scopes) ? Object.keys(auth.scopes) : [];
   const undeclared = described.filter((s) => !signIn.scopes.includes(s));
   if (undeclared.length && signIn.scopes.length)
-    asStep.add("as.scopes.unlisted", "warn", `Described in auth.scopes but not in any \`scopes_supported\`: ${undeclared.join(", ")}.`, "4.7");
+    asStep.add("as.scopes.unlisted", "warn", `Described in auth.scopes but not in any \`scopes_supported\`: ${undeclared.slice(0, 20).map(nameOf).join(", ")}${undeclared.length > 20 ? `, and ${undeclared.length - 20} more` : ""}.`, "4.7");
   return { signIn, authMethods };
 }
 
 async function checkUcp(
   fetcher: Fetcher,
+  inv: Invocation,
   report: Report,
   domain: string,
   extensions: Json,
@@ -488,8 +501,8 @@ async function checkUcp(
   const profileUrl = `https://${domain}/.well-known/ucp`;
   for (const p of agentEntries)
     if (p.type === "ucp" && p.endpoint !== profileUrl)
-      step.add("ucp.endpoint", "fail", `The \`ucp\` conversation entry's endpoint is ${JSON.stringify(p.endpoint)}; it must be the UCP profile URL, ${profileUrl}.`, "UCP 5");
-  const res = await getOnce(fetcher, profileUrl);
+      step.add("ucp.endpoint", "fail", `The \`ucp\` conversation entry's endpoint is ${describeUrl(p.endpoint)}; it must be the UCP profile URL, ${profileUrl}.`, "UCP 5");
+  const res = await getOnce(fetcher, profileUrl, inv);
   step.step.exchanges.push(res.exchange);
   if (res.response && res.response.status >= 300 && res.response.status < 400) {
     step.add("ucp.redirect", "fail", "The UCP profile redirects. A Personal Agent must not follow it or use a profile from another host.", "UCP 3");
@@ -501,14 +514,14 @@ async function checkUcp(
     step.add("ucp.fetch", "fail", `No usable UCP profile at ${profileUrl} (${res.exchange.error ?? `HTTP ${res.exchange.status}`}).`, "UCP 2");
     return null;
   }
-  step.add("ucp.ok", "pass", `UCP profile found on the same host, UCP version ${JSON.stringify(ucp.version ?? null)}.`, "UCP 3");
+  step.add("ucp.ok", "pass", `UCP profile found on the same host, UCP version ${describeValue(ucp.version ?? null)}.`, "UCP 3");
   const capabilities = isObj(ucp.capabilities) ? Object.keys(ucp.capabilities) : [];
   const services = isObj(ucp.services) ? ucp.services : {};
   const serviceLines: string[] = [];
   const hosts = new Set<string>();
   for (const [name, bindings] of Object.entries(services)) {
-    const transports = Array.isArray(bindings) ? bindings.filter(isObj).map((b) => String(b.transport ?? "?")) : [];
-    serviceLines.push(`${name} (${[...new Set(transports)].join(", ")})`);
+    const transports = Array.isArray(bindings) ? bindings.filter(isObj).map((b) => (b.transport === undefined ? "?" : nameOf(b.transport))) : [];
+    if (serviceLines.length < 20) serviceLines.push(`${nameOf(name)} (${[...new Set(transports)].slice(0, 10).join(", ")})`);
     if (Array.isArray(bindings))
       for (const b of bindings.filter(isObj))
         if (isStr(b.endpoint))
@@ -529,7 +542,8 @@ async function checkUcp(
   const elsewhere = [...hosts].filter((h) => h.toLowerCase() !== domain);
   if (elsewhere.length)
     step.add("ucp.hosts", "info", `UCP service endpoints are on ${elsewhere.join(", ")}. They still get the Session header as endpoints of this extension.`, "UCP 2");
-  if (capabilities.length) step.add("ucp.capabilities", "info", `Capabilities: ${capabilities.join(", ")}.`, "UCP 3");
+  if (capabilities.length)
+    step.add("ucp.capabilities", "info", `Capabilities: ${capabilities.slice(0, 100).map(nameOf).join(", ")}${capabilities.length > 100 ? `, and ${capabilities.length - 100} more` : ""}.`, "UCP 3");
   if (agentEntries.some((p) => p.type === "ucp") && !capabilities.includes("dev.ucp.common.ask"))
     step.add("ucp.ask", "fail", "A `ucp` conversation entry requires the profile to offer `dev.ucp.common.ask`.", "UCP 5");
   else if (agentEntries.some((p) => p.type === "ucp")) step.add("ucp.ask.ok", "pass", "The profile offers UCP Ask, so the `ucp` conversation entry is reachable.", "UCP 5");
@@ -583,10 +597,10 @@ function sanitizeReport(r: Report): Report {
           ...(isStr(r.organization.domain) ? { domain: sanitizeText(r.organization.domain, 253) } : {}),
         }
       : null,
-    signIn: r.signIn ? { ...r.signIn, issuer: r.signIn.issuer == null ? null : u(r.signIn.issuer), scopes: r.signIn.scopes.slice(0, 100).map((x) => sanitizeText(x, 100)) } : null,
+    signIn: r.signIn ? { ...r.signIn, issuer: r.signIn.issuer == null ? null : u(r.signIn.issuer), scopes: r.signIn.scopes.slice(0, 100).map(nameOf) } : null,
     channels: r.channels.slice(0, 100).map((c) => ({
       ...c,
-      type: sanitizeText(c.type, 100),
+      type: c.type === "(none)" ? c.type : nameOf(c.type),
       ...(c.url != null ? { url: u(c.url) } : {}),
       ...(c.description != null ? { description: t(c.description) } : {}),
       ...(c.note != null ? { note: t(c.note) } : {}),
@@ -606,8 +620,9 @@ function sanitizeReport(r: Report): Report {
       ? {
           profileUrl: u(r.ucp.profileUrl),
           version: r.ucp.version == null ? null : sanitizeText(r.ucp.version, 40),
-          capabilities: r.ucp.capabilities.slice(0, 100).map((x) => sanitizeText(x, 100)),
-          mcpEndpoint: r.ucp.mcpEndpoint == null ? null : u(r.ucp.mcpEndpoint),
+          capabilities: r.ucp.capabilities.slice(0, 100).map(nameOf),
+          // A routing URL is shown in full only when it carries nothing Relay would hide.
+          mcpEndpoint: r.ucp.mcpEndpoint == null ? null : publicUrl(r.ucp.mcpEndpoint),
         }
       : null,
   };

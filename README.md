@@ -42,12 +42,13 @@ Live: **https://relay.runoutlabs.ai** ([record-store sample](https://relay.runou
 - Inspect with the 0.4 fallback: `/api/inspect?domain=example.com&fallback=0.4`
 - Sample: `GET /api/sample` inspects the record-store sample in `src/sample.ts` and returns an aggregate tally only. It counts how often each finding appears; it doesn't rank stores.
 
-Results are cached for five minutes so a demo doesn't hit the same store repeatedly. Cache keys use only the effective inputs (normalized domain, fallback flag, query, and the normalized, de-duplicated store list), so extra query parameters don't bypass the cache. `HEAD` is refused with `405` on the three API routes above, since answering it would mean doing the work.
+Complete results are cached for five minutes so a demo doesn't hit the same store repeatedly. An incomplete result is sent with `Cache-Control: no-store` and never cached, and responses say `x-relay-cache: hit` or `miss`. Catalog endpoints are kept in the shared routing cache only when they have no credentials, query, or fragment and a short, plain path; any other endpoint is used for that request only. Cache keys use only the effective inputs (normalized domain, fallback flag, query, and the normalized, de-duplicated store list), so extra query parameters don't bypass the cache. `HEAD` is refused with `405` on the three API routes above, since answering it would mean doing the work.
 
 API responses note:
 
 - `report.input` is the normalized domain, and empty when the input was rejected. Rejected input is never echoed.
-- Search and sample responses carry `coverage`: whether all work finished within the request's limits, which limit stopped it (`budget` or `deadline`), and how many operations were used. A store cut short has `status: "incomplete"`; search also reports `rejectedStores`, the number of `stores` entries that weren't valid domains.
+- Inspect, search and sample responses carry `coverage`: whether all planned work finished within the request's limits, which limit stopped it (`budget` or `deadline`), how many operations were used, and how many optional cache operations were skipped. Complete means the planned work was done, not that every upstream answered: a store whose own request timed out or failed is reported as that store's `error`, not as a limit. A store cut short by a limit has `status: "incomplete"`. Search also reports `rejectedStores`, the number of `stores` entries that weren't valid domains, `enrichmentIncomplete`, and `discogs.complete`, which is false when a Discogs lookup was skipped to stay within the limits.
+- Each trace exchange may carry `outcome` (`destination`, `budget`, `deadline`, `timeout`, `too-large`, `bad-body`, `network` or `cancelled`) when it failed. Bodies that aren't JSON, or are nested too deeply, are summarized rather than shown, and formatted bodies are cut at a fixed size.
 
 ## Limits and outbound requests
 
