@@ -10,7 +10,7 @@ import { cacheKey, createHandler } from "../src/index";
 import { PAGE_HTML } from "../src/page";
 import { inspect } from "../src/inspect";
 import { Invocation, readBounded, REQUEST_LIMIT } from "../src/limits";
-import { displayUrl, EMBEDDED_INVALID, EMBEDDED_TOO_DEEP, EMBEDDED_TOO_LONG, isShareableUrl, MAX_EMBEDDED_CHARS, MAX_EMBEDDED_SHOWN, nameOf, publicUrl, redactValue, sanitizeText, sliceUnits } from "../src/redact";
+import { displayUrl, EMBEDDED_INVALID, EMBEDDED_TOO_DEEP, EMBEDDED_TOO_LONG, isShareableUrl, MAX_EMBEDDED_CHARS, MAX_EMBEDDED_SHOWN, nameOf, publicUrl, redactValue, sanitizeText, sliceUnits, URL_NOT_CHECKED } from "../src/redact";
 import { runSample, SAMPLE_DOMAINS } from "../src/sample";
 import { CATALOG_LIMITS, descText, discogsSearchLink, parseQuery, searchStores, toListings } from "../src/search";
 import type { Fetcher } from "../src/types";
@@ -1605,10 +1605,23 @@ describe("final deadline boundaries", () => {
   };
 
   it("doesn't decode an inner entry when the deadline passes during its body read", async () => {
-    installCache().store.set(`https://cache.relay.internal/${encodeURIComponent("k")}`, { body: json({ v: "LATE_DECODE" }), headers: [] });
-    const live = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    // Pre-match and post-match liveness hold; liveness fails only after the body is read.
+    const live = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
     const parse = vi.spyOn(JSON, "parse");
+    let read = false;
+    const stored = installCache();
+    const match = stored.match.bind(stored);
+    stored.match = async (req: Request) => {
+      const hit = await match(req);
+      if (!hit) return hit;
+      const body = await hit.text();
+      return new Response(new ReadableStream<Uint8Array>({ pull(c) { read = true; c.enqueue(new TextEncoder().encode(body)); c.close(); } }, { highWaterMark: 0 }));
+    };
+    stored.store.set(`https://cache.relay.internal/${encodeURIComponent("k")}`, { body: json({ v: "LATE_DECODE" }), headers: [] });
     expect(await getJson("k", { live })).toBeNull();
+    // The body-read boundary was reached: pre-match and post-match liveness held, the body was read.
+    expect(read).toBe(true);
+    expect(live).toHaveBeenCalledTimes(3);
     expect(parse.mock.calls.some(([t]) => String(t).includes("LATE_DECODE"))).toBe(false);
     parse.mockRestore();
     expect(await getJson("k", { live: () => true })).toEqual({ v: "LATE_DECODE" });
@@ -1773,5 +1786,79 @@ describe("the outer response cache has its own namespace for this revision", () 
     expect(warm.res.headers.get("x-relay-cache")).toBe("hit");
     expect(warm.text).not.toContain("PRIOR_V5_MARKER");
     expect(warm.body.verdict).toBe("usable");
+  });
+});
+
+// ---------- fail-closed URL display when percent-decoding fails ----------
+
+describe("a diagnostic URL that can't be fully decoded is withheld", () => {
+  const MAL_TOKEN = "https://accounts.platform.example/authentication/1001/oauth/%73k_live_MARKERmal0123456789%ZZ/token";
+  const MAL_REMOVED = "https://www.records.example/join/%73k_live_MARKERmrm0123456789%ZZ/../session";
+  const MAL_ELSEWHERE = "https://www.records.example/apis/%73k_live_MARKERmel0123456789/../%E0%A4%A/catalog";
+  const SAFE_CHANNEL = "https://www.records.example/api/v1/catalog";
+
+  it("never returns raw or canonical text it couldn't decode, and keeps decodable ordinary URLs", () => {
+    for (const raw of [MAL_TOKEN, MAL_REMOVED, MAL_ELSEWHERE]) {
+      const shown = displayUrl(raw);
+      expect(shown, raw).not.toContain("MARKER");
+      expect(shown, raw).toBe(URL_NOT_CHECKED);
+      expect(JSON.stringify(redactValue({ token_endpoint: raw })), raw).not.toContain("MARKER");
+    }
+    for (const ok of [SAFE_CHANNEL, "https://accounts.platform.example/authentication/1001/oauth/token", "https://www.records.example/search/steely%20dan", `${MCP}?shop=records`]) expect(displayUrl(ok)).toBe(ok);
+  });
+
+  it("keeps them out of the Worker's inspect response and outer cache write, and keeps safe URLs", async () => {
+    const cache = installCache();
+    const as = JSON.parse(fixture("platform.as.json"));
+    as.token_endpoint = MAL_TOKEN;
+    const poppy = JSON.parse(fixture("platform-0.4.poppy.json"));
+    poppy.web = { browser_session_endpoint: MAL_REMOVED };
+    poppy.apis = [{ type: "x-catalog", url: MAL_ELSEWHERE, description: "Catalog" }, { type: "x-public", url: SAFE_CHANNEL, description: "Public" }];
+    vi.stubGlobal("fetch", fakeNet({ ...searchRoutes(), [AS_URL]: json(as), [POPPY_URL]: json(poppy) }));
+    const r = await get(worker().h, `/api/inspect?domain=${STORE}&fallback=0.4`);
+    const outer = cache.puts.filter((p) => p.key.includes("/inspect?"));
+    expect(outer).toHaveLength(1);
+    for (const text of [r.text, outer[0]!.body]) {
+      expect(text).not.toContain("MARKER");
+      expect(text).not.toContain("%73k_live_");
+      expect(text).toContain("authentication/1001/oauth/authorize");
+      expect(text).toContain("authentication/1001/oauth/revoke");
+      expect(text).toContain(SAFE_CHANNEL);
+    }
+    expect((r.body.channels as { url?: string }[]).map((c) => c.url)).toContain(SAFE_CHANNEL);
+  });
+});
+
+describe("a field name that can't be fully decoded is left out", () => {
+  const MAL_NAME = "%73k_live_MARKERfld0123456789%ZZ";
+
+  it("leaves out the name and its value, and keeps ordinary names", () => {
+    const out = JSON.stringify(redactValue({ [MAL_NAME]: "q7fieldvalue", "dev.ucp.shopping": 3, "orders:read": "See your orders", "100%25": 1 }));
+    expect(out).not.toContain("MARKER");
+    expect(out).not.toContain("q7fieldvalue");
+    expect(out).toContain(`"(names not shown)":"[1 field with a name Relay doesn't show]"`);
+    expect(out).toContain('"dev.ucp.shopping":3');
+    expect(out).toContain('"orders:read":"See your orders"');
+    expect(out).toContain('"100%25":1');
+  });
+
+  it("keeps it out of the Worker's inspect response and outer cache write, and keeps OAuth metadata", async () => {
+    const cache = installCache();
+    const as = JSON.parse(fixture("platform.as.json"));
+    as[MAL_NAME] = "q7fieldvalue";
+    vi.stubGlobal("fetch", fakeNet({ ...searchRoutes(), [AS_URL]: json(as) }));
+    const r = await get(worker().h, `/api/inspect?domain=${STORE}&fallback=0.4`);
+    const outer = cache.puts.filter((p) => p.key.includes("/inspect?"));
+    expect(outer).toHaveLength(1);
+    for (const text of [r.text, outer[0]!.body]) {
+      expect(text).not.toContain("MARKER");
+      expect(text).not.toContain("%73k_live_");
+      expect(text).not.toContain("q7fieldvalue");
+      expect(text).toContain("authentication/1001/oauth/token");
+      expect(text).toContain("grant_types_supported");
+    }
+    const shown = JSON.parse((r.body.steps as { exchanges: { url: string; body?: string }[] }[]).flatMap((s) => s.exchanges).find((e) => e.url === AS_URL)!.body!);
+    expect(shown["(names not shown)"]).toBe("[1 field with a name Relay doesn't show]");
+    expect(shown.code_challenge_methods_supported).toEqual(["S256"]);
   });
 });

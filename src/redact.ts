@@ -146,18 +146,26 @@ function redactEmbedded(s: string, ctx: Ctx, depth: number): string {
 const UNSAFE_NAMES = "(names not shown)";
 const USERINFO = /^[^\s/@]*:[^\s/@]*@|:\/\/[^\s/]*@/;
 
-/** A field name that carries a recognizable credential or URL userinfo, decoded or not. */
+/**
+ * A field name that carries a recognizable credential or URL userinfo, decoded or not. A name that
+ * can't be percent-decoded can't be checked, so it counts as unsafe (fail closed).
+ */
 function unsafeName(k: string): boolean {
-  return hasRecognizableSecret(k) || USERINFO.test(k) || hasRecognizableSecret(safeDecode(k));
+  const d = decoded(k);
+  return d === null || hasRecognizableSecret(k) || USERINFO.test(k) || hasRecognizableSecret(d);
 }
 
-function safeDecode(s: string): string {
+/** Percent-decoded text, or null when the encoding is malformed and the text can't be decoded. */
+function decoded(s: string): string | null {
   try {
     return decodeURIComponent(s);
   } catch {
-    return s;
+    return null;
   }
 }
+
+/** Shown in place of a URL whose spelling Relay couldn't fully decode, so couldn't check. */
+export const URL_NOT_CHECKED = "[URL not shown: Relay couldn't check it]";
 
 /** True when text carries a credential Relay recognizes (a JWT, a bearer value, a key=value secret, a prefixed API key). */
 export function hasRecognizableSecret(s: string): boolean {
@@ -361,14 +369,19 @@ export function displayUrl(raw: string): string {
   } catch {
     return "[unparseable URL]";
   }
-  // A path segment carrying a recognizable credential, as written or percent-decoded, is withheld.
+  // Inspection fails closed: a URL whose raw spelling or any path segment can't be percent-decoded
+  // can't be checked, so none of it is shown.
+  const rawDecoded = decoded(raw);
   const segments = u.pathname.split("/");
-  const cleaned = segments.map((seg) => (seg && (hasRecognizableSecret(seg) || hasRecognizableSecret(safeDecode(seg))) ? REDACTED : seg));
+  const segDecoded = segments.map(decoded);
+  if (rawDecoded === null || segDecoded.includes(null)) return URL_NOT_CHECKED;
+  // A path segment carrying a recognizable credential, as written or percent-decoded, is withheld.
+  const cleaned = segments.map((seg, i) => (seg && (hasRecognizableSecret(seg) || hasRecognizableSecret(segDecoded[i]!)) ? REDACTED : seg));
   const pathChanged = cleaned.some((seg, i) => seg !== segments[i]);
   // Nothing to remove: keep the URL exactly as written, so exact-match checks read true. The parser
   // can drop part of the raw spelling (a dot segment, say), so that spelling is checked too, as
   // written and percent-decoded; one that fails gets the cleaned canonical form instead.
-  if (!pathChanged && !/[@?#]/.test(raw) && !/\s/.test(raw) && !hasRecognizableSecret(raw) && !hasRecognizableSecret(safeDecode(raw))) return raw;
+  if (!pathChanged && !/[@?#]/.test(raw) && !/\s/.test(raw) && !hasRecognizableSecret(raw) && !hasRecognizableSecret(rawDecoded)) return raw;
   if (pathChanged) u.pathname = cleaned.join("/");
   u.username = "";
   u.password = "";
