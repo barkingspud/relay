@@ -13,6 +13,30 @@ const isObj = (v: unknown): v is Json => !!v && typeof v === "object" && !Array.
 const isStr = (v: unknown): v is string => typeof v === "string";
 
 export const UCP_VERSION = "2026-08-25";
+
+/**
+ * Relay's UCP platform profile. A business offers the intersection of its capabilities and the
+ * platform's, so a profile that declares none gets no tools at all. Relay declares only what it
+ * uses: catalog search and lookup, and Ask. No checkout, no payment handlers.
+ */
+export function platformProfile() {
+  const base = `https://ucp.dev/${UCP_VERSION}`;
+  const cap = (spec: string, schema: string) => [{ version: UCP_VERSION, spec: `${base}/specification/${spec}/`, schema: `${base}/schemas/${schema}` }];
+  return {
+    ucp: {
+      version: UCP_VERSION,
+      services: {
+        "dev.ucp.shopping": [{ version: UCP_VERSION, spec: `${base}/specification/overview/`, transport: "mcp", schema: `${base}/services/shopping/mcp.openrpc.json` }],
+      },
+      capabilities: {
+        "dev.ucp.shopping.catalog.search": cap("shopping/catalog", "shopping/catalog_search.json"),
+        "dev.ucp.shopping.catalog.lookup": cap("shopping/catalog", "shopping/catalog_lookup.json"),
+        "dev.ucp.common.ask": cap("common/ask", "common/ask.json"),
+      },
+      payment_handlers: {},
+    },
+  };
+}
 const TIMEOUT_MS = 10000;
 
 // ---------- Query parsing ----------

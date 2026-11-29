@@ -1,7 +1,7 @@
 import { inspect } from "./inspect";
 import { PAGE_HTML } from "./page";
 import { runSample, SAMPLE_DOMAINS } from "./sample";
-import { searchStores, UCP_VERSION } from "./search";
+import { platformProfile, searchStores } from "./search";
 
 export interface Env {
   /** Optional Discogs personal access token, set with `wrangler secret put DISCOGS_TOKEN`. */
@@ -50,7 +50,7 @@ export default {
 
     // Relay's UCP platform profile. UCP asks a platform to name one on every request.
     if (url.pathname === "/ucp/profile.json") {
-      return json({ ucp: { version: UCP_VERSION, services: {}, payment_handlers: {} } });
+      return json(platformProfile());
     }
 
     if (url.pathname === "/health") return json({ ok: true });

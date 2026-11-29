@@ -99,3 +99,13 @@ describe("searchStores", () => {
     expect(r.listings).toEqual([]);
   });
 });
+
+describe("platform profile", () => {
+  it("declares the catalog capabilities Relay uses, and nothing to pay or check out with", async () => {
+    const { platformProfile } = await import("../src/search");
+    const p = platformProfile().ucp;
+    expect(Object.keys(p.capabilities).sort()).toEqual(["dev.ucp.common.ask", "dev.ucp.shopping.catalog.lookup", "dev.ucp.shopping.catalog.search"]);
+    expect(p.payment_handlers).toEqual({});
+    expect(p.services["dev.ucp.shopping"][0]!.transport).toBe("mcp");
+  });
+});
