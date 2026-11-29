@@ -3,7 +3,7 @@
 // over MCP, made independently of the Poppy `ucp` extension: Relay has no Session identity yet,
 // and the UCP extension allows UCP used on its own (UCP 2, 4). Every step lands in a trace.
 
-import { cachedJson } from "./cache";
+import { getJson, hasCache, putJson } from "./cache";
 import { inspect } from "./inspect";
 import { USER_AGENT } from "./net";
 import { redactText } from "./redact";
@@ -173,10 +173,39 @@ export async function searchStores(
   domains: string[],
   opts: { fetcher?: Fetcher; profileUrl: string; discogs?: DiscogsAuth; now?: Date },
 ): Promise<SearchResponse> {
-  const fetcher = opts.fetcher ?? fetch;
+  const base = opts.fetcher ?? fetch;
   const now = opts.now ?? new Date();
   const query = parseQuery(raw);
-  const perStore = await Promise.all(domains.map((d) => searchOne(d, query, fetcher, opts.profileUrl, now)));
+  // Count every outbound request, Cache API calls included, against the Workers per-invocation limit.
+  const budget: Budget = { used: 0 };
+  const fetcher: Fetcher = (url, init) => {
+    budget.used++;
+    return base(url, init);
+  };
+  const cacheCall = () => {
+    if (hasCache()) budget.used++;
+  };
+
+  // Discovery documents change rarely: one cache entry holds the whole store set's discovery for an hour.
+  const discoveryKey = `discovery:v2:${domains.map((d) => d.toLowerCase()).sort().join(",")}`;
+  cacheCall();
+  const known = (await getJson<Record<string, Report>>(discoveryKey)) ?? {};
+  let fresh = false;
+  const discover = async (domain: string): Promise<{ report: Report; cached: boolean }> => {
+    const hit = known[domain.toLowerCase()];
+    if (hit) return { report: hit, cached: true };
+    const report = await inspect(domain, fetcher, now, { fallback04: true, signedOutOnly: true });
+    if (report.verdict !== "error") {
+      known[domain.toLowerCase()] = report;
+      fresh = true;
+    }
+    return { report, cached: false };
+  };
+  const perStore = await Promise.all(domains.map((d) => searchOne(d, query, fetcher, opts.profileUrl, discover)));
+  if (fresh) {
+    cacheCall();
+    await putJson(discoveryKey, known, 3600);
+  }
   const listings = perStore.flatMap((r) => r.listings);
   // Exact title phrase first, then pressing hints matched, then in stock, then cheapest. This orders records, not stores.
   listings.sort(
@@ -186,7 +215,7 @@ export async function searchStores(
       Number(b.available !== false) - Number(a.available !== false) ||
       (a.priceMinor ?? Infinity) - (b.priceMinor ?? Infinity),
   );
-  const discogs = await matchDiscogs(listings, query, fetcher, opts.discogs);
+  const discogs = await matchDiscogs(listings, fetcher, opts.discogs, budget, cacheCall);
   return { query, searchedAt: now.toISOString(), profile: opts.profileUrl, stores: perStore.map((r) => r.store), listings, discogs };
 }
 
@@ -195,13 +224,9 @@ async function searchOne(
   query: ParsedQuery,
   fetcher: Fetcher,
   profileUrl: string,
-  now: Date,
+  discover: (domain: string) => Promise<{ report: Report; cached: boolean }>,
 ): Promise<{ store: StoreResult; listings: Listing[] }> {
-  // Discovery documents change rarely; reuse a store's discovery for an hour.
-  const { value: report, cached } = await cachedJson(`discovery:0.4:${domain.toLowerCase()}`, 3600, async () => {
-    const r = await inspect(domain, fetcher, now, { fallback04: true });
-    return { value: r, keep: r.verdict !== "error" };
-  });
+  const { report, cached } = await discover(domain);
   const store: StoreResult = {
     store: report.host ?? domain,
     storeName: report.organization?.name ?? null,
@@ -453,7 +478,14 @@ function shorten(t: string): string {
 
 // ---------- Discogs ----------
 
+/** Workers on the free plan may make 50 outbound requests per invocation; keep a margin. */
+const REQUEST_BUDGET = 46;
+interface Budget {
+  used: number;
+}
+
 const DISCOGS_LOOKUPS = 6;
+const DISCOGS_CACHE_KEY = "discogs:answers:v1";
 const DISCOGS_GAP_MS = 300;
 const DISCOGS_HEADERS = ["x-discogs-ratelimit", "x-discogs-ratelimit-used", "x-discogs-ratelimit-remaining", "retry-after"];
 
@@ -489,23 +521,47 @@ export function barcodeCandidates(l: Pick<Listing, "barcodes" | "sku">): string[
 
 async function matchDiscogs(
   listings: Listing[],
-  query: ParsedQuery,
   fetcher: Fetcher,
   auth: DiscogsAuth | undefined,
+  budget: Budget,
+  cacheCall: () => void,
 ): Promise<{ enabled: boolean; note: string; exchanges: HttpExchange[] }> {
   const exchanges: HttpExchange[] = [];
-  for (const l of listings) l.discogs = { releaseId: null, url: discogsSearchLink(splitArtistTitle(l.title).title), title: null, how: "search-link" };
+  for (const l of listings) {
+    const { artist, title } = splitArtistTitle(l.title);
+    l.discogs = { releaseId: null, url: discogsSearchLink(artist ? `${artist} ${title}` : title), title: null, how: "search-link" };
+  }
   if (!auth?.key || !auth.secret) return { enabled: false, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead.", exchanges };
 
-  const state = { limited: false, calls: 0 };
+  // Discogs answers (misses too) are kept for a day in one cache entry, so repeat searches cost Discogs nothing.
+  cacheCall();
+  const answers = (await getJson<Record<string, DiscogsMatch | null>>(DISCOGS_CACHE_KEY)) ?? {};
+  let fresh = false;
+  const state = { limited: false, calls: 0, budgetHit: false };
   const seen = new Map<string, DiscogsMatch | null>();
   const lookup = async (key: string, params: Record<string, string>, how: DiscogsMatch["how"]) => {
     if (seen.has(key)) return seen.get(key)!;
+    const url = `https://api.discogs.com/database/search?${new URLSearchParams({ ...params, per_page: "3" })}`;
+    if (url in answers) {
+      const m = answers[url] ?? null;
+      exchanges.push({ method: "GET", url, status: 200, headers: { "x-relay-cache": "hit" }, ms: 0, body: m ? `cached: ${m.title ?? m.releaseId}` : "cached: no match" });
+      seen.set(key, m);
+      return m;
+    }
     if (state.limited || state.calls >= DISCOGS_LOOKUPS) return null;
+    // Leave room for the cache write at the end.
+    if (budget.used + 2 > REQUEST_BUDGET) {
+      state.budgetHit = true;
+      return null;
+    }
     if (state.calls++ > 0) await new Promise((r) => setTimeout(r, DISCOGS_GAP_MS));
-    const m = await discogsSearch(fetcher, auth, params, how, exchanges, state);
-    seen.set(key, m);
-    return m;
+    const r = await discogsFetch(fetcher, auth, url, how, exchanges, state);
+    if (r.ok) {
+      answers[url] = r.match;
+      fresh = true;
+    }
+    seen.set(key, r.match);
+    return r.match;
   };
   // Best matches first, so the lookup budget goes to the listings people will look at.
   for (const l of listings) {
@@ -521,32 +577,21 @@ async function matchDiscogs(
     }
     if (m) l.discogs = m;
   }
+  if (fresh) {
+    cacheCall();
+    await putJson(DISCOGS_CACHE_KEY, answers, 86400);
+  }
   const matched = listings.filter((l) => l.discogs?.releaseId).length;
+  const rest = `${listings.length - matched} listing${listings.length - matched === 1 ? "" : "s"} link to a Discogs search instead (matched ${matched})`;
   return {
     enabled: true,
     note: state.limited
-      ? `Discogs is rate-limiting Relay right now, so ${listings.length - matched} listing${listings.length - matched === 1 ? "" : "s"} link to a Discogs search instead (matched ${matched}).`
-      : `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then artist and title for exact titles; title matches are a best guess).`,
+      ? `Discogs is rate-limiting right now, so ${rest}. Discogs counts requests per network address, and Cloudflare Workers share theirs, so this depends on other traffic too.`
+      : state.budgetHit
+        ? `Relay ran out of outbound requests for this search (Cloudflare allows 50), so ${rest}. A repeat search reuses cached discovery and does better.`
+        : `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then artist and title for exact titles; title matches are a best guess).`,
     exchanges,
   };
-}
-
-async function discogsSearch(
-  fetcher: Fetcher,
-  auth: DiscogsAuth,
-  params: Record<string, string>,
-  how: DiscogsMatch["how"],
-  exchanges: HttpExchange[],
-  state: { limited: boolean },
-): Promise<DiscogsMatch | null> {
-  const url = `https://api.discogs.com/database/search?${new URLSearchParams({ ...params, per_page: "3" })}`;
-  // Answers are cached for a day (misses too), so repeat searches cost Discogs nothing.
-  const { value, cached } = await cachedJson(`discogs:${url}`, 86400, async () => {
-    const r = await discogsFetch(fetcher, auth, url, how, exchanges, state);
-    return { value: r, keep: r.ok };
-  });
-  if (cached) exchanges.push({ method: "GET", url, status: 200, headers: { "x-relay-cache": "hit" }, ms: 0, body: value.match ? `cached: ${value.match.title ?? value.match.releaseId}` : "cached: no match" });
-  return value.match;
 }
 
 async function discogsFetch(

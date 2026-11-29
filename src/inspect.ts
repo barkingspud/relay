@@ -26,6 +26,8 @@ class StepBuilder {
 export interface InspectOptions {
   /** Also implement 0.4, so a 0.4-only document is usable (3.4 lets an agent implement several versions). */
   fallback04?: boolean;
+  /** Skip issuer discovery (steps 4 and 5). Signed-out search doesn't need it, and it saves two requests per Company. */
+  signedOutOnly?: boolean;
 }
 
 /** 1.0 rules that 0.4 didn't have. Under the 0.4 fallback they're reported, not failed. */
@@ -227,7 +229,9 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
   const auth = isObj(doc.auth) ? doc.auth : {};
   const extensions = isObj(doc.extensions) ? doc.extensions : {};
   const agentEntries = isObj(doc.agent) && Array.isArray(doc.agent.protocols) ? doc.agent.protocols.filter(isObj) : [];
-  const { signIn, authMethods } = await findIssuer(fetcher, report, orgDomain, auth, extensions, agentEntries);
+  const { signIn, authMethods } = opts.signedOutOnly
+    ? skipIssuer(report, auth)
+    : await findIssuer(fetcher, report, orgDomain, auth, extensions, agentEntries);
 
   // Step 6: UCP profile, when the Company says it speaks UCP.
   let ucpCapabilities: string[] = [];
@@ -280,6 +284,13 @@ export function authServerMetadataUrl(issuer: string): string {
   const u = new URL(issuer);
   const path = u.pathname === "/" ? "" : u.pathname.replace(/\/$/, "");
   return `${u.origin}/.well-known/oauth-authorization-server${path}`;
+}
+
+function skipIssuer(report: Report, auth: Json): { signIn: SignIn; authMethods: string[] | null } {
+  const step = new StepBuilder("Find the OAuth issuer");
+  step.add("issuer.skipped", "info", "Skipped: this is a signed-out search, so Relay doesn't look up the sign-in issuer.", "3.2");
+  report.steps.push(step.step);
+  return { signIn: { issuer: null, disabled: auth.disabled === true, direct: false, device: false, par: "no", dpop: false, scopes: [] }, authMethods: null };
 }
 
 async function findIssuer(

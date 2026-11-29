@@ -1,6 +1,6 @@
-// A small JSON cache over the Workers Cache API. In tests (no `caches`), it simply runs the work.
-// It keeps a busy page from repeating discovery for every search, which also keeps a search
-// under the Workers limit on outbound requests.
+// A small JSON cache over the Workers Cache API. In tests (no `caches`), reads miss and writes do nothing.
+// Each read or write is one Cache API call, and those count toward the Workers limit on
+// outbound requests per invocation, so callers keep one entry per job rather than one per item.
 
 const ORIGIN = "https://cache.relay.internal";
 
@@ -9,24 +9,30 @@ function store(): Cache | null {
   return c?.default ?? null;
 }
 
-export async function cachedJson<T>(key: string, ttlSeconds: number, make: () => Promise<{ value: T; keep: boolean }>): Promise<{ value: T; cached: boolean }> {
+const req = (key: string) => new Request(`${ORIGIN}/${encodeURIComponent(key)}`);
+
+/** True when a real cache is present, so a read or write costs one request. */
+export function hasCache(): boolean {
+  return store() !== null;
+}
+
+export async function getJson<T>(key: string): Promise<T | null> {
   const cache = store();
-  const req = new Request(`${ORIGIN}/${encodeURIComponent(key)}`);
-  if (cache) {
-    try {
-      const hit = await cache.match(req);
-      if (hit) return { value: (await hit.json()) as T, cached: true };
-    } catch {
-      /* fall through to a fresh fetch */
-    }
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(req(key));
+    return hit ? ((await hit.json()) as T) : null;
+  } catch {
+    return null;
   }
-  const { value, keep } = await make();
-  if (cache && keep) {
-    try {
-      await cache.put(req, new Response(JSON.stringify(value), { headers: { "content-type": "application/json", "cache-control": `public, max-age=${ttlSeconds}` } }));
-    } catch {
-      /* caching is best effort */
-    }
+}
+
+export async function putJson(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+  const cache = store();
+  if (!cache) return;
+  try {
+    await cache.put(req(key), new Response(JSON.stringify(value), { headers: { "content-type": "application/json", "cache-control": `public, max-age=${ttlSeconds}` } }));
+  } catch {
+    /* caching is best effort */
   }
-  return { value, cached: false };
 }

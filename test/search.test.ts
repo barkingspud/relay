@@ -53,7 +53,8 @@ describe("searchStores", () => {
     const store = r.stores[0]!;
     expect(store.status).toBe("ok");
     expect(store.discovery.fallback).toBe(true);
-    expect(store.discovery.signedOutOnly).toBe(true);
+    // Signed-out search skips issuer discovery, so the sign-in-only UCP rules aren't checked here.
+    expect(store.discovery.signedOutOnly).toBe(false);
     // $90 NM is over budget; G+ is below VG+. The original that matches comes before the cheaper reissue.
     expect(r.listings.map((l) => l.productId)).toEqual(["gid://shop/Product/1", "gid://shop/Product/2"]);
     const orig = r.listings.find((l) => l.productId === "gid://shop/Product/1")!;
@@ -63,6 +64,8 @@ describe("searchStores", () => {
     expect(reissue.missed).toContain("original");
     expect(r.discogs.enabled).toBe(false);
     expect(orig.discogs?.how).toBe("search-link");
+    // The fallback link keeps the artist, so two records with the same title don't share a search.
+    expect(decodeURIComponent(orig.discogs!.url)).toMatch(/q=.+ .+/);
   });
 
   it("sends a signed-out UCP search: profile named, no token, no Session header", async () => {
@@ -74,6 +77,8 @@ describe("searchStores", () => {
     expect(headers.get("ucp-agent")).toBe(`profile="${PROFILE}"`);
     expect(headers.has("authorization")).toBe(false);
     expect(headers.has("poppy-session")).toBe(false);
+    // Issuer discovery is skipped, to stay inside the Workers request limit across many stores.
+    expect(net.calls.some((c) => c.url.includes("oauth-protected-resource") || c.url.includes("oauth-authorization-server"))).toBe(false);
     const body = JSON.parse(String(call.init.body));
     expect(body.params.name).toBe("search_catalog");
     expect(body.params.arguments.meta["ucp-agent"].profile).toBe(PROFILE);
