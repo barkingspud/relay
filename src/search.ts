@@ -164,7 +164,7 @@ export interface SearchResponse {
   profile: string;
   stores: StoreResult[];
   listings: Listing[];
-  discogs: { enabled: boolean; note: string };
+  discogs: { enabled: boolean; note: string; exchanges: HttpExchange[] };
 }
 
 export async function searchStores(
@@ -460,55 +460,100 @@ export function discogsSearchLink(q: string): string {
   return `https://www.discogs.com/search/?q=${encodeURIComponent(q)}&type=all&format_exact=Vinyl`;
 }
 
+/** "Miles Davis - Kind Of Blue [180 Gram] (Mono)" -> { artist: "Miles Davis", title: "Kind Of Blue" }. */
+export function splitArtistTitle(raw: string): { artist: string | null; title: string } {
+  const clean = raw
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
+    .replace(/^pre-?order:?\s*/i, "")
+    .replace(/\b(vinyl|lp|2lp|3lp|180 ?g(ram)?|exclusive|remaster(ed)?|reissue)\b/gi, " ")
+    .replace(/\/.*$/, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const m = /^(.+?)\s*(?:\s[-–—]\s|:\s)\s*(.+)$/.exec(clean);
+  return m ? { artist: m[1]!.trim(), title: m[2]!.trim() } : { artist: null, title: clean };
+}
+
+/** Barcodes from the listing, or an all-digit SKU that looks like a UPC/EAN (11-digit UPCs often lose their leading 0). */
+export function barcodeCandidates(l: Pick<Listing, "barcodes" | "sku">): string[] {
+  const out = l.barcodes.map((b) => b.replace(/\D/g, "")).filter((b) => /^\d{8,14}$/.test(b));
+  if (l.sku && /^\d{11,13}$/.test(l.sku)) out.push(l.sku.length === 11 ? `0${l.sku}` : l.sku);
+  return [...new Set(out)];
+}
+
 async function matchDiscogs(
   listings: Listing[],
   query: ParsedQuery,
   fetcher: Fetcher,
   auth: DiscogsAuth | undefined,
-): Promise<{ enabled: boolean; note: string }> {
-  for (const l of listings) l.discogs = { releaseId: null, url: discogsSearchLink(l.title), title: null, how: "search-link" };
-  if (!auth?.key || !auth.secret) return { enabled: false, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead." };
+): Promise<{ enabled: boolean; note: string; exchanges: HttpExchange[] }> {
+  const exchanges: HttpExchange[] = [];
+  for (const l of listings) l.discogs = { releaseId: null, url: discogsSearchLink(splitArtistTitle(l.title).title), title: null, how: "search-link" };
+  if (!auth?.key || !auth.secret) return { enabled: false, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead.", exchanges };
 
   const seen = new Map<string, Promise<DiscogsMatch | null>>();
   const lookup = (key: string, params: Record<string, string>, how: DiscogsMatch["how"]) => {
     if (!seen.has(key)) {
       if (seen.size >= DISCOGS_LOOKUPS) return Promise.resolve(null);
-      seen.set(key, discogsSearch(fetcher, auth, params, how));
+      seen.set(key, discogsSearch(fetcher, auth, params, how, exchanges));
     }
     return seen.get(key)!;
   };
-  await Promise.all(
-    listings.map(async (l) => {
-      const barcode = l.barcodes.find((b) => /^\d{8,14}$/.test(b.replace(/\D/g, "")));
-      let m: DiscogsMatch | null = null;
-      if (barcode) m = await lookup(`b:${barcode}`, { barcode, type: "release" }, "barcode");
-      if (!m) m = await lookup(`t:${l.title.toLowerCase()}`, { q: l.title, type: "release", format: "Vinyl" }, "title");
-      if (m) l.discogs = m;
-    }),
-  );
+  // Best matches first, so the lookup budget goes to the listings people will look at.
+  for (const l of listings) {
+    let m: DiscogsMatch | null = null;
+    for (const barcode of barcodeCandidates(l)) {
+      m = await lookup(`b:${barcode}`, { barcode, type: "release" }, "barcode");
+      if (m) break;
+    }
+    if (!m) {
+      const { artist, title } = splitArtistTitle(l.title);
+      const params: Record<string, string> = artist ? { artist, release_title: title, type: "release", format: "Vinyl" } : { q: title, type: "release", format: "Vinyl" };
+      m = await lookup(`t:${artist ?? ""}|${title}`.toLowerCase(), params, "title");
+    }
+    if (m) l.discogs = m;
+  }
   const matched = listings.filter((l) => l.discogs?.releaseId).length;
-  return { enabled: true, note: `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then title; title matches are a best guess).` };
+  return {
+    enabled: true,
+    note: `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then artist and title; title matches are a best guess).`,
+    exchanges,
+  };
 }
 
-async function discogsSearch(fetcher: Fetcher, auth: DiscogsAuth, params: Record<string, string>, how: DiscogsMatch["how"]): Promise<DiscogsMatch | null> {
+async function discogsSearch(
+  fetcher: Fetcher,
+  auth: DiscogsAuth,
+  params: Record<string, string>,
+  how: DiscogsMatch["how"],
+  exchanges: HttpExchange[],
+): Promise<DiscogsMatch | null> {
   const url = `https://api.discogs.com/database/search?${new URLSearchParams({ ...params, per_page: "3" })}`;
+  const started = Date.now();
+  // The key and secret go in a header, never in the URL, so the trace can show the URL as is.
+  const exchange: HttpExchange = { method: "GET", url, status: null, headers: {}, ms: 0 };
+  exchanges.push(exchange);
   try {
     const res = await fetcher(url, {
       method: "GET",
       headers: { authorization: `Discogs key=${auth.key}, secret=${auth.secret}`, "user-agent": USER_AGENT, accept: "application/json" },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    if (!res.ok) return null;
-    const j: unknown = await res.json();
-    const first = isObj(j) && Array.isArray(j.results) ? j.results.find(isObj) : undefined;
+    exchange.status = res.status;
+    exchange.ms = Date.now() - started;
+    const text = await res.text();
+    if (!res.ok) {
+      exchange.body = shorten(redactText(text));
+      return null;
+    }
+    const j: unknown = JSON.parse(text);
+    const results = isObj(j) && Array.isArray(j.results) ? j.results.filter(isObj) : [];
+    exchange.body = `${results.length} result(s)${results[0] ? `; first: ${String(results[0].title ?? "")} (${String(results[0].id ?? "")})` : ""}`;
+    const first = results[0];
     if (!first || typeof first.id !== "number") return null;
-    return {
-      releaseId: first.id,
-      url: `https://www.discogs.com/release/${first.id}`,
-      title: isStr(first.title) ? first.title : null,
-      how,
-    };
-  } catch {
+    return { releaseId: first.id, url: `https://www.discogs.com/release/${first.id}`, title: isStr(first.title) ? first.title : null, how };
+  } catch (err) {
+    exchange.ms = Date.now() - started;
+    exchange.error = err instanceof Error ? err.message : String(err);
     return null;
   }
 }

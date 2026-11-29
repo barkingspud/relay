@@ -172,3 +172,21 @@ describe("ranking", () => {
     ]);
   });
 });
+
+describe("Discogs inputs", () => {
+  it("splits store titles into artist and release title", async () => {
+    const { splitArtistTitle } = await import("../src/search");
+    expect(splitArtistTitle("Miles Davis - Kind of Blue [180 Gram]")).toEqual({ artist: "Miles Davis", title: "Kind of Blue" });
+    expect(splitArtistTitle("Steely Dan: Aja (180g Analog Remaster) Vinyl LP")).toEqual({ artist: "Steely Dan", title: "Aja" });
+    expect(splitArtistTitle("Miles Davis - Kind Of Blue/2LP/Orig & Corrected [Vinyl]")).toEqual({ artist: "Miles Davis", title: "Kind Of Blue" });
+    expect(splitArtistTitle("Aja LP")).toEqual({ artist: null, title: "Aja" });
+  });
+
+  it("treats an all-digit SKU as a UPC candidate", async () => {
+    const { barcodeCandidates } = await import("../src/search");
+    expect(barcodeCandidates({ barcodes: [], sku: "88883761031" })).toEqual(["088883761031"]);
+    expect(barcodeCandidates({ barcodes: [], sku: "843602869685" })).toEqual(["843602869685"]);
+    expect(barcodeCandidates({ barcodes: [], sku: "lp-14147" })).toEqual([]);
+    expect(barcodeCandidates({ barcodes: [], sku: "2661788" })).toEqual([]);
+  });
+});

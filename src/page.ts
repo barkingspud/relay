@@ -135,6 +135,7 @@ const SPEC = "https://personalagentprotocol.org/docs/1.0/spec";
 const ANCHORS = {"3":"discovery","3.1":"fields","3.2":"oauth-server","3.3":"extensions","3.4":"versions","4":"oauth","4.1":"agent-identity","4.2":"direct-sign-in","4.7":"scopes","6":"web-browsing","7":"apis","8.1":"conversation-protocols","9":"task-coverage"};
 const UCP = {"2":"support","3":"discovery","4":"authorization","5":"conversations"};
 function refLink(ref) {
+  if (!ref) return null;
   const m = /^UCP (\\d+)$/.exec(ref);
   const href = m ? SPEC.replace("/spec", "/extensions/ucp") + (UCP[m[1]] ? "#" + UCP[m[1]] : "") : SPEC + (ANCHORS[ref] ? "#" + ANCHORS[ref] : "");
   return el("a", { class: "ref", href, rel: "noopener", target: "_blank" }, m ? ref : "§" + ref);
@@ -273,7 +274,7 @@ function renderSearch(r) {
         el("div", {},
           el("div", { class: "title" }, link ? el("a", { href: link, target: "_blank", rel: "noopener" }, l.title) : l.title, l.variantTitle ? " \u00b7 " + l.variantTitle : ""),
           el("div", { class: "meta", text: l.storeName + (l.available === false ? " \u00b7 sold out" : "") + (l.grade ? " \u00b7 graded " + l.grade : "") }),
-          el("div", {}, l.matched.map((m) => el("span", { class: "pill ok", text: m })), l.missed.map((m) => el("span", { class: "pill miss", text: m })),
+          el("div", {}, l.matched.map((m) => el("span", { class: "pill ok", text: m })), l.missed.map((m) => el("span", { class: "pill miss", text: "no " + m, title: "Not stated in the listing" })),
             dg ? el("a", { class: "pill", href: dg, target: "_blank", rel: "noopener" }, l.discogs.releaseId ? "Discogs " + l.discogs.releaseId + (l.discogs.how === "title" ? " (best guess)" : "") : "Find on Discogs") : null)),
         el("div", { class: "price", text: usd(l.priceMinor, l.currency) })));
     }
@@ -287,6 +288,7 @@ function renderSearch(r) {
       { level, message: s.note || s.status, ref: "UCP 2" }];
     trace.append(step({ title: (s.storeName || s.store) + " \u00b7 " + s.store, checks, exchanges: s.exchanges, advisory: false }, i, false));
   });
+  if (r.discogs.exchanges && r.discogs.exchanges.length) trace.append(step({ title: "Discogs \u00b7 api.discogs.com", checks: [{ level: "info", message: r.discogs.note, ref: "" }], exchanges: r.discogs.exchanges, advisory: false }, r.stores.length, false));
   wrap.append(trace);
   return wrap;
 }
