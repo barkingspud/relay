@@ -3,6 +3,7 @@
 // over MCP, made independently of the Poppy `ucp` extension: Relay has no Session identity yet,
 // and the UCP extension allows UCP used on its own (UCP 2, 4). Every step lands in a trace.
 
+import { cachedJson } from "./cache";
 import { inspect } from "./inspect";
 import { USER_AGENT } from "./net";
 import { redactText } from "./redact";
@@ -196,7 +197,11 @@ async function searchOne(
   profileUrl: string,
   now: Date,
 ): Promise<{ store: StoreResult; listings: Listing[] }> {
-  const report = await inspect(domain, fetcher, now, { fallback04: true });
+  // Discovery documents change rarely; reuse a store's discovery for an hour.
+  const { value: report, cached } = await cachedJson(`discovery:0.4:${domain.toLowerCase()}`, 3600, async () => {
+    const r = await inspect(domain, fetcher, now, { fallback04: true });
+    return { value: r, keep: r.verdict !== "error" };
+  });
   const store: StoreResult = {
     store: report.host ?? domain,
     storeName: report.organization?.name ?? null,
@@ -247,7 +252,7 @@ async function searchOne(
   }
   const listings = toListings(result.data, store.store, store.storeName ?? store.store, query);
   store.found = listings.length;
-  store.note = `${listings.length} listing${listings.length === 1 ? "" : "s"} from UCP catalog search${report.fallback ? ", found through the 0.4 fallback" : ""}.`;
+  store.note = `${listings.length} listing${listings.length === 1 ? "" : "s"} from UCP catalog search${report.fallback ? ", found through the 0.4 fallback" : ""}${cached ? " (discovery reused from the last hour)" : ""}.`;
   return { store, listings };
 }
 
@@ -448,7 +453,9 @@ function shorten(t: string): string {
 
 // ---------- Discogs ----------
 
-const DISCOGS_LOOKUPS = 8;
+const DISCOGS_LOOKUPS = 6;
+const DISCOGS_GAP_MS = 300;
+const DISCOGS_HEADERS = ["x-discogs-ratelimit", "x-discogs-ratelimit-used", "x-discogs-ratelimit-remaining", "retry-after"];
 
 /** Relay's own Discogs application credentials (consumer key and secret), used for database search only. */
 export interface DiscogsAuth {
@@ -490,13 +497,15 @@ async function matchDiscogs(
   for (const l of listings) l.discogs = { releaseId: null, url: discogsSearchLink(splitArtistTitle(l.title).title), title: null, how: "search-link" };
   if (!auth?.key || !auth.secret) return { enabled: false, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead.", exchanges };
 
-  const seen = new Map<string, Promise<DiscogsMatch | null>>();
-  const lookup = (key: string, params: Record<string, string>, how: DiscogsMatch["how"]) => {
-    if (!seen.has(key)) {
-      if (seen.size >= DISCOGS_LOOKUPS) return Promise.resolve(null);
-      seen.set(key, discogsSearch(fetcher, auth, params, how, exchanges));
-    }
-    return seen.get(key)!;
+  const state = { limited: false, calls: 0 };
+  const seen = new Map<string, DiscogsMatch | null>();
+  const lookup = async (key: string, params: Record<string, string>, how: DiscogsMatch["how"]) => {
+    if (seen.has(key)) return seen.get(key)!;
+    if (state.limited || state.calls >= DISCOGS_LOOKUPS) return null;
+    if (state.calls++ > 0) await new Promise((r) => setTimeout(r, DISCOGS_GAP_MS));
+    const m = await discogsSearch(fetcher, auth, params, how, exchanges, state);
+    seen.set(key, m);
+    return m;
   };
   // Best matches first, so the lookup budget goes to the listings people will look at.
   for (const l of listings) {
@@ -505,7 +514,7 @@ async function matchDiscogs(
       m = await lookup(`b:${barcode}`, { barcode, type: "release" }, "barcode");
       if (m) break;
     }
-    if (!m) {
+    if (!m && l.exactTitle) {
       const { artist, title } = splitArtistTitle(l.title);
       const params: Record<string, string> = artist ? { artist, release_title: title, type: "release", format: "Vinyl" } : { q: title, type: "release", format: "Vinyl" };
       m = await lookup(`t:${artist ?? ""}|${title}`.toLowerCase(), params, "title");
@@ -515,7 +524,9 @@ async function matchDiscogs(
   const matched = listings.filter((l) => l.discogs?.releaseId).length;
   return {
     enabled: true,
-    note: `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then artist and title; title matches are a best guess).`,
+    note: state.limited
+      ? `Discogs is rate-limiting Relay right now, so ${listings.length - matched} listing${listings.length - matched === 1 ? "" : "s"} link to a Discogs search instead (matched ${matched}).`
+      : `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then artist and title for exact titles; title matches are a best guess).`,
     exchanges,
   };
 }
@@ -526,8 +537,26 @@ async function discogsSearch(
   params: Record<string, string>,
   how: DiscogsMatch["how"],
   exchanges: HttpExchange[],
+  state: { limited: boolean },
 ): Promise<DiscogsMatch | null> {
   const url = `https://api.discogs.com/database/search?${new URLSearchParams({ ...params, per_page: "3" })}`;
+  // Answers are cached for a day (misses too), so repeat searches cost Discogs nothing.
+  const { value, cached } = await cachedJson(`discogs:${url}`, 86400, async () => {
+    const r = await discogsFetch(fetcher, auth, url, how, exchanges, state);
+    return { value: r, keep: r.ok };
+  });
+  if (cached) exchanges.push({ method: "GET", url, status: 200, headers: { "x-relay-cache": "hit" }, ms: 0, body: value.match ? `cached: ${value.match.title ?? value.match.releaseId}` : "cached: no match" });
+  return value.match;
+}
+
+async function discogsFetch(
+  fetcher: Fetcher,
+  auth: DiscogsAuth,
+  url: string,
+  how: DiscogsMatch["how"],
+  exchanges: HttpExchange[],
+  state: { limited: boolean },
+): Promise<{ ok: boolean; match: DiscogsMatch | null }> {
   const started = Date.now();
   // The key and secret go in a header, never in the URL, so the trace can show the URL as is.
   const exchange: HttpExchange = { method: "GET", url, status: null, headers: {}, ms: 0 };
@@ -540,20 +569,25 @@ async function discogsSearch(
     });
     exchange.status = res.status;
     exchange.ms = Date.now() - started;
+    for (const h of DISCOGS_HEADERS) {
+      const v = res.headers.get(h);
+      if (v) exchange.headers[h] = v;
+    }
     const text = await res.text();
+    if (res.status === 429) state.limited = true;
     if (!res.ok) {
       exchange.body = shorten(redactText(text));
-      return null;
+      return { ok: false, match: null };
     }
     const j: unknown = JSON.parse(text);
     const results = isObj(j) && Array.isArray(j.results) ? j.results.filter(isObj) : [];
     exchange.body = `${results.length} result(s)${results[0] ? `; first: ${String(results[0].title ?? "")} (${String(results[0].id ?? "")})` : ""}`;
     const first = results[0];
-    if (!first || typeof first.id !== "number") return null;
-    return { releaseId: first.id, url: `https://www.discogs.com/release/${first.id}`, title: isStr(first.title) ? first.title : null, how };
+    if (!first || typeof first.id !== "number") return { ok: true, match: null };
+    return { ok: true, match: { releaseId: first.id, url: `https://www.discogs.com/release/${first.id}`, title: isStr(first.title) ? first.title : null, how } };
   } catch (err) {
     exchange.ms = Date.now() - started;
     exchange.error = err instanceof Error ? err.message : String(err);
-    return null;
+    return { ok: false, match: null };
   }
 }
