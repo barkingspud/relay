@@ -517,7 +517,7 @@ describe("what reaches public output and every cache", () => {
     expect(net.calls.filter((c) => new Headers(c.init.headers).has("authorization")).every((c) => c.url.startsWith("https://api.discogs.com/"))).toBe(true);
 
     // All three cache layers were written, so the absence checks below aren't vacuous.
-    expect(cache.puts.some((p) => p.key.includes("response-cache.relay.internal/v5/") && p.key.includes("/inspect?"))).toBe(true);
+    expect(cache.puts.some((p) => p.key.includes("response-cache.relay.internal/v6/") && p.key.includes("/inspect?"))).toBe(true);
     expect(cache.puts.some((p) => p.key.includes("/search?"))).toBe(true);
     expect(cache.puts.some((p) => p.key.includes("/sample?"))).toBe(true);
     expect(cache.puts.some((p) => p.key.includes(encodeURIComponent("discovery:v5:")))).toBe(true);
@@ -1051,7 +1051,7 @@ describe("cached entries are rebuilt and validated on read", () => {
     expect(cache.matched.some((k) => k.includes("response-cache.relay.internal/v4/"))).toBe(false);
     expect(cache.matched.some((k) => k.includes(encodeURIComponent("discovery:v4:")))).toBe(false);
     expect(cache.matched.some((k) => k.includes(encodeURIComponent("discogs:answers:v3")))).toBe(false);
-    expect(cache.matched.some((k) => k.includes("response-cache.relay.internal/v5/"))).toBe(true);
+    expect(cache.matched.some((k) => k.includes("response-cache.relay.internal/v6/"))).toBe(true);
   });
 
   it("treats a marked outer entry that is malformed, incomplete, oversized, or has unexpected headers as a miss, and serves a valid one", async () => {
@@ -1649,5 +1649,129 @@ describe("final deadline boundaries", () => {
     expect(r.res.headers.get("cache-control")).toBe("no-store");
     await sleep(250);
     expect(cancelled).toBe(true);
+  });
+});
+
+// ---------- completion patch: URL publication, inner-cache deadline boundaries, outer namespace ----------
+
+describe("every recognized URL is shown under one display policy", () => {
+  const ENC_TOKEN = "https://accounts.platform.example/authentication/1001/oauth/%73k_live_MARKERtokenc0123456789/token";
+  const DOTTED_CHANNEL = "https://www.records.example/join/sk_live_MARKERchan0123456789/../session";
+  const DOTTED_ENC_CHANNEL = "https://www.records.example/apis/%73k_live_MARKERchenc0123456789/../catalog";
+  const SAFE_CHANNEL = "https://www.records.example/api/v1/catalog";
+
+  it("withholds a percent-encoded credential in a URL without @, ? or # in text, and one removed by normalization", () => {
+    expect(JSON.stringify(redactValue({ token_endpoint: ENC_TOKEN }))).not.toContain("MARKER");
+    for (const raw of [DOTTED_CHANNEL, DOTTED_ENC_CHANNEL]) expect(displayUrl(raw), raw).not.toContain("MARKER");
+    expect(displayUrl(DOTTED_CHANNEL)).toBe("https://www.records.example/join/session");
+    // Ordinary URLs, including OAuth endpoints and a query that routing depends on, read as written.
+    for (const ok of [SAFE_CHANNEL, "https://accounts.platform.example/authentication/1001/oauth/token", `${MCP}?shop=records`, "https://Www.Records.example/Path"]) {
+      expect(displayUrl(ok)).toBe(ok);
+      expect(JSON.stringify(redactValue({ endpoint_url: ok }))).toContain(ok);
+    }
+  });
+
+  it("keeps both bypasses out of the Worker's inspect response and its outer cache write, and keeps safe URLs", async () => {
+    const cache = installCache();
+    const as = JSON.parse(fixture("platform.as.json"));
+    as.token_endpoint = ENC_TOKEN;
+    const poppy = JSON.parse(fixture("platform-0.4.poppy.json"));
+    poppy.web = { browser_session_endpoint: DOTTED_CHANNEL };
+    poppy.apis = [{ type: "x-catalog", url: DOTTED_ENC_CHANNEL, description: "Catalog" }, { type: "x-public", url: SAFE_CHANNEL, description: "Public" }];
+    vi.stubGlobal("fetch", fakeNet({ ...searchRoutes(), [AS_URL]: json(as), [POPPY_URL]: json(poppy) }));
+    const r = await get(worker().h, `/api/inspect?domain=${STORE}&fallback=0.4`);
+    const outer = cache.puts.filter((p) => p.key.includes("/inspect?"));
+    expect(outer).toHaveLength(1);
+    for (const text of [r.text, outer[0]!.body]) {
+      expect(text).not.toContain("MARKER");
+      expect(text).not.toContain("%73k_live_");
+      expect(text).toContain("authentication/1001/oauth/authorize");
+      expect(text).toContain("authentication/1001/oauth/revoke");
+      expect(text).toContain(SAFE_CHANNEL);
+    }
+    const urls = (r.body.channels as { url?: string }[]).map((c) => c.url);
+    expect(urls).toContain(SAFE_CHANNEL);
+    expect(urls).toContain("https://www.records.example/join/session");
+    // Routing is unaffected: the same store still searches.
+    const searched = await get(worker().h, `/api/search?q=Aja&stores=${STORE}`);
+    expect(searched.body.stores[0].status).toBe("ok");
+  });
+});
+
+describe("inner cache operations check the deadline immediately before they start", () => {
+  it("doesn't start an inner match for an expired invocation, and does on time", async () => {
+    const cache = installCache();
+    cache.store.set(`https://cache.relay.internal/${encodeURIComponent("k")}`, { body: json({ v: 1 }), headers: [] });
+    expect(await getJson("k", { live: () => false })).toBeNull();
+    expect(cache.ops).toBe(0);
+    expect(await getJson("k", { live: () => true })).toEqual({ v: 1 });
+    expect(cache.ops).toBe(1);
+  });
+
+  it("doesn't start the discovery match when the deadline passes right after its reservation", async () => {
+    const cache = installCache();
+    const inv = new Invocation();
+    let crossed = false;
+    const expired = inv.expired.bind(inv);
+    const cacheOp = inv.cacheOp.bind(inv);
+    inv.expired = () => crossed || expired();
+    inv.cacheOp = () => {
+      const ok = cacheOp();
+      if (ok) crossed = true;
+      return ok;
+    };
+    await searchStores("Aja", [STORE], { fetcher: fakeNet(searchRoutes()), profileUrl: PROFILE, invocation: inv });
+    expect(cache.matched.some((k) => k.includes(encodeURIComponent("discovery:")))).toBe(false);
+  });
+
+  it("doesn't put an entry when the deadline passes while the write is prepared, and disposes of the prepared body", async () => {
+    const cache = installCache();
+    let expired = false;
+    const prepared: Response[] = [];
+    const Real = Response;
+    vi.stubGlobal("Response", class extends Real {
+      constructor(...args: ConstructorParameters<typeof Response>) {
+        super(...args);
+        prepared.push(this);
+        expired = true;
+      }
+    });
+    await putJson("k", { v: 1 }, 60, { live: () => !expired });
+    vi.stubGlobal("Response", Real);
+    expect(cache.puts).toHaveLength(0);
+    expect(prepared).toHaveLength(1);
+    // The prepared body was cancelled, so it is no longer readable.
+    expect(prepared[0]!.bodyUsed).toBe(true);
+    // On time, the write happens.
+    await putJson("k", { v: 1 }, 60, { live: () => true });
+    expect(cache.puts).toHaveLength(1);
+  });
+});
+
+describe("the outer response cache has its own namespace for this revision", () => {
+  it("doesn't reuse an entry under the previous v5 key, writes a fresh one under v6, and serves that", async () => {
+    const path = `/api/inspect?domain=${STORE}&fallback=0.4`;
+    const key = cacheKey(new URL(`https://relay.test${path}`), "inspect", { domain: STORE, fallback: "0.4" }).url;
+    const prior = key.replace("response-cache.relay.internal/v6/", "response-cache.relay.internal/v5/");
+    // A complete entry as an earlier producer wrote it, with output the current rules wouldn't produce.
+    const seed = installCache();
+    vi.stubGlobal("fetch", fakeNet(searchRoutes()));
+    await get(worker().h, path);
+    const written = seed.puts.find((p) => p.key.includes("/inspect?"))!;
+    const body = JSON.parse(written.body);
+    body.headline = "PRIOR_V5_MARKER";
+    const cache = installCache();
+    cache.store.set(prior, { body: json(body), headers: [...written.headers.entries()] });
+    const w = worker();
+    const cold = await get(w.h, path);
+    expect(cold.text).not.toContain("PRIOR_V5_MARKER");
+    expect(key).toContain("response-cache.relay.internal/v6/");
+    expect(cold.res.headers.get("x-relay-cache")).toBe("miss");
+    expect(cold.body.verdict).toBe("usable");
+    expect(cache.puts.filter((p) => p.key.includes("/inspect?")).map((p) => p.key)).toEqual([key]);
+    const warm = await get(w.h, path);
+    expect(warm.res.headers.get("x-relay-cache")).toBe("hit");
+    expect(warm.text).not.toContain("PRIOR_V5_MARKER");
+    expect(warm.body.verdict).toBe("usable");
   });
 });

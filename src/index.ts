@@ -18,9 +18,9 @@ const CACHE_SECONDS = 300;
 /**
  * Namespace for the shared response cache. Keys are built from the effective inputs only, under a
  * synthetic origin, so responses cached by earlier versions (keyed by the raw request URL, or under
- * v4 and before, whose bodies predate the current output rules) are never looked up again.
+ * v5 and before, whose bodies predate the current output rules) are never looked up again.
  */
-const CACHE_ORIGIN = "https://response-cache.relay.internal/v5";
+const CACHE_ORIGIN = "https://response-cache.relay.internal/v6";
 /** Largest cached response body Relay reads back; a larger one is treated as a miss. */
 const MAX_CACHED_RESPONSE_BYTES = 4 * 1024 * 1024;
 /** Set on every response Relay stores; a cached response without it is never served. */

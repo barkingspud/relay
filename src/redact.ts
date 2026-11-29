@@ -166,8 +166,8 @@ export function hasRecognizableSecret(s: string): boolean {
 
 export function redactString(s: string): string {
   return s
-    // Only URLs that carry userinfo, a query, or a fragment are rewritten; others read as written.
-    .replace(URL_IN_TEXT, (u) => (/[@?#]/.test(u) ? displayUrl(u) : u))
+    // Every URL goes through the display policy; one with nothing to remove reads as written.
+    .replace(URL_IN_TEXT, (u) => displayUrl(u))
     .replace(JWT, REDACTED)
     .replace(BEARER, `$1 ${REDACTED}`)
     .replace(KEY_VALUE, `$1=${REDACTED}`)
@@ -365,8 +365,10 @@ export function displayUrl(raw: string): string {
   const segments = u.pathname.split("/");
   const cleaned = segments.map((seg) => (seg && (hasRecognizableSecret(seg) || hasRecognizableSecret(safeDecode(seg))) ? REDACTED : seg));
   const pathChanged = cleaned.some((seg, i) => seg !== segments[i]);
-  // Nothing to remove: keep the URL exactly as written, so exact-match checks read true.
-  if (!pathChanged && !/[@?#]/.test(raw) && !/\s/.test(raw)) return raw;
+  // Nothing to remove: keep the URL exactly as written, so exact-match checks read true. The parser
+  // can drop part of the raw spelling (a dot segment, say), so that spelling is checked too, as
+  // written and percent-decoded; one that fails gets the cleaned canonical form instead.
+  if (!pathChanged && !/[@?#]/.test(raw) && !/\s/.test(raw) && !hasRecognizableSecret(raw) && !hasRecognizableSecret(safeDecode(raw))) return raw;
   if (pathChanged) u.pathname = cleaned.join("/");
   u.username = "";
   u.password = "";

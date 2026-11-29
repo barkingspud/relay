@@ -38,7 +38,10 @@ export async function getJson<T>(key: string, opts: ReadOptions = {}): Promise<T
   const cache = store();
   if (!cache) return null;
   try {
-    const hit = await cache.match(req(key));
+    const request = req(key);
+    // The last check before the match starts: an expired request doesn't start one.
+    if (opts.live && !opts.live()) return null;
+    const hit = await cache.match(request);
     if (!hit) return null;
     if (opts.live && !opts.live()) {
       cancelBody(hit.body);
@@ -55,16 +58,21 @@ export async function getJson<T>(key: string, opts: ReadOptions = {}): Promise<T
 }
 
 /**
- * Write one entry. `live` is checked after the value is serialized, immediately before the write
- * starts: false (the request has no time left) means the write isn't started.
+ * Write one entry. `live` is checked after the value is serialized and the request and response
+ * are built, immediately before the write starts: false (the request has no time left) means the
+ * write isn't started, and the prepared body is released.
  */
 export async function putJson(key: string, value: unknown, ttlSeconds: number, opts: { live?: () => boolean } = {}): Promise<void> {
   const cache = store();
   if (!cache) return;
   try {
-    const body = JSON.stringify(value);
-    if (opts.live && !opts.live()) return;
-    await cache.put(req(key), new Response(body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${ttlSeconds}` } }));
+    const request = req(key);
+    const response = new Response(JSON.stringify(value), { headers: { "content-type": "application/json", "cache-control": `public, max-age=${ttlSeconds}` } });
+    if (opts.live && !opts.live()) {
+      cancelBody(response.body);
+      return;
+    }
+    await cache.put(request, response);
   } catch {
     /* caching is best effort */
   }
