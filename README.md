@@ -13,7 +13,7 @@ Type what you want, such as `Aja, original US, VG+, under $40`. For each store i
 1. Discovers the store through Poppy with the **0.4 fallback** on. Relay implements 1.0 and 0.4, and spec 3.4 has an agent choose the newest version it implements. The documents live today declare 0.4, so the trace says when the fallback was used. Rules that are new in 1.0 are reported as gaps, not failures.
 2. Reads the store's UCP profile from discovery and calls `search_catalog` on its `dev.ucp.shopping` MCP endpoint. The query goes as text, and the price goes as a filter. The call names Relay's UCP platform profile (`/ucp/profile.json`) in `meta["ucp-agent"]` and the `UCP-Agent` header. This is UCP used on its own, which the Poppy `ucp` extension allows; Relay doesn't send the Poppy Session header yet.
 3. Checks grade and pressing hints (`original`, `US`, `mono`, …) against each listing's text. Listings below the grade you asked for are dropped. Hints show as matched or missed and never filter.
-4. Matches listings to Discogs releases, by barcode first and then title, when a `DISCOGS_TOKEN` secret is set. A title match is labelled as a best guess. Without a token, each listing links to a Discogs search.
+4. Matches listings to Discogs releases, by barcode first and then title, when Relay's own Discogs app key and secret are set. A title match is labelled as a best guess. Without them, each listing links to a Discogs search.
 
 Results are listed cheapest first. The per-store trace is in alphabetical order and shows every request and response.
 
@@ -54,7 +54,7 @@ npm run dev       # wrangler dev, http://localhost:8787
 npm run deploy    # wrangler deploy (needs a Cloudflare login)
 ```
 
-The Worker has no bindings. It has one optional secret, `DISCOGS_TOKEN`, a Discogs personal access token (`npx wrangler secret put DISCOGS_TOKEN`). Tests use a fake network (`test/helpers.ts`), with fixtures modelled on the spec's own examples and on documents seen in the wild, renamed to `.example` hosts.
+The Worker has no bindings. It has two optional secrets, the consumer key and secret of a Discogs application registered for Relay (`npx wrangler secret put DISCOGS_CONSUMER_KEY` and `npx wrangler secret put DISCOGS_CONSUMER_SECRET`). Use an app registered for Relay alone, not a personal token or another app's keys. Tests use a fake network (`test/helpers.ts`), with fixtures modelled on the spec's own examples and on documents seen in the wild, renamed to `.example` hosts.
 
 ## What's next
 

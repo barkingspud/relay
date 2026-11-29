@@ -80,17 +80,17 @@ describe("searchStores", () => {
     expect(body.params.arguments.catalog).toMatchObject({ query: "Aja", filters: { price: { max: 4000 } } });
   });
 
-  it("matches Discogs by barcode first when a token is set", async () => {
+  it("matches Discogs by barcode first when Relay's app key is set", async () => {
     const net = fakeNet({
       ...routes(),
       "https://api.discogs.com/database/search?barcode=076732100614&type=release&per_page=3": JSON.stringify({ results: [{ id: 1234567, title: "Steely Dan - Aja" }] }),
     });
-    const r = await searchStores("Aja under $40", ["www.records.example"], { fetcher: net, profileUrl: PROFILE, discogsToken: "t0ken" });
+    const r = await searchStores("Aja under $40", ["www.records.example"], { fetcher: net, profileUrl: PROFILE, discogs: { key: "k3y", secret: "s3cret" } });
     const orig = r.listings.find((l) => l.productId === "gid://shop/Product/1")!;
     expect(orig.discogs).toMatchObject({ releaseId: 1234567, how: "barcode" });
     const discogsCall = net.calls.find((c) => c.url.startsWith("https://api.discogs.com"))!;
-    expect(new Headers(discogsCall.init.headers).get("authorization")).toBe("Discogs token=t0ken");
-    expect(JSON.stringify(r)).not.toContain("t0ken");
+    expect(new Headers(discogsCall.init.headers).get("authorization")).toBe("Discogs key=k3y, secret=s3cret");
+    expect(JSON.stringify(r)).not.toContain("s3cret");
   });
 
   it("reports stores without poppy.json instead of failing the search", async () => {

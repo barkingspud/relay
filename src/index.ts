@@ -4,8 +4,9 @@ import { runSample, SAMPLE_DOMAINS } from "./sample";
 import { platformProfile, searchStores } from "./search";
 
 export interface Env {
-  /** Optional Discogs personal access token, set with `wrangler secret put DISCOGS_TOKEN`. */
-  DISCOGS_TOKEN?: string;
+  /** Optional: Relay's own Discogs application consumer key and secret, for release matching. */
+  DISCOGS_CONSUMER_KEY?: string;
+  DISCOGS_CONSUMER_SECRET?: string;
 }
 
 const MAX_STORES = 12;
@@ -44,7 +45,7 @@ export default {
       const listed = (url.searchParams.get("stores") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
       const stores = (listed.length ? listed : SAMPLE_DOMAINS).slice(0, MAX_STORES);
       return cached(request, ctx, async () =>
-        json(await searchStores(q, stores, { profileUrl: `${url.origin}/ucp/profile.json`, discogsToken: env.DISCOGS_TOKEN })),
+        json(await searchStores(q, stores, { profileUrl: `${url.origin}/ucp/profile.json`, discogs: env.DISCOGS_CONSUMER_KEY && env.DISCOGS_CONSUMER_SECRET ? { key: env.DISCOGS_CONSUMER_KEY, secret: env.DISCOGS_CONSUMER_SECRET } : undefined })),
       );
     }
 

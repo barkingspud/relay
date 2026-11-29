@@ -161,7 +161,7 @@ export interface SearchResponse {
 export async function searchStores(
   raw: string,
   domains: string[],
-  opts: { fetcher?: Fetcher; profileUrl: string; discogsToken?: string; now?: Date },
+  opts: { fetcher?: Fetcher; profileUrl: string; discogs?: DiscogsAuth; now?: Date },
 ): Promise<SearchResponse> {
   const fetcher = opts.fetcher ?? fetch;
   const now = opts.now ?? new Date();
@@ -170,7 +170,7 @@ export async function searchStores(
   const listings = perStore.flatMap((r) => r.listings);
   // Cheapest available first. This orders records, not stores.
   listings.sort((a, b) => Number(b.available !== false) - Number(a.available !== false) || (a.priceMinor ?? Infinity) - (b.priceMinor ?? Infinity));
-  const discogs = await matchDiscogs(listings, query, fetcher, opts.discogsToken);
+  const discogs = await matchDiscogs(listings, query, fetcher, opts.discogs);
   return { query, searchedAt: now.toISOString(), profile: opts.profileUrl, stores: perStore.map((r) => r.store), listings, discogs };
 }
 
@@ -382,6 +382,12 @@ function shorten(t: string): string {
 
 const DISCOGS_LOOKUPS = 8;
 
+/** Relay's own Discogs application credentials (consumer key and secret), used for database search only. */
+export interface DiscogsAuth {
+  key: string;
+  secret: string;
+}
+
 export function discogsSearchLink(q: string): string {
   return `https://www.discogs.com/search/?q=${encodeURIComponent(q)}&type=all&format_exact=Vinyl`;
 }
@@ -390,16 +396,16 @@ async function matchDiscogs(
   listings: Listing[],
   query: ParsedQuery,
   fetcher: Fetcher,
-  token: string | undefined,
+  auth: DiscogsAuth | undefined,
 ): Promise<{ enabled: boolean; note: string }> {
   for (const l of listings) l.discogs = { releaseId: null, url: discogsSearchLink(l.title), title: null, how: "search-link" };
-  if (!token) return { enabled: false, note: "Discogs matching is off (no API token set), so each result links to a Discogs search instead." };
+  if (!auth?.key || !auth.secret) return { enabled: false, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead." };
 
   const seen = new Map<string, Promise<DiscogsMatch | null>>();
   const lookup = (key: string, params: Record<string, string>, how: DiscogsMatch["how"]) => {
     if (!seen.has(key)) {
       if (seen.size >= DISCOGS_LOOKUPS) return Promise.resolve(null);
-      seen.set(key, discogsSearch(fetcher, token, params, how));
+      seen.set(key, discogsSearch(fetcher, auth, params, how));
     }
     return seen.get(key)!;
   };
@@ -416,12 +422,12 @@ async function matchDiscogs(
   return { enabled: true, note: `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then title; title matches are a best guess).` };
 }
 
-async function discogsSearch(fetcher: Fetcher, token: string, params: Record<string, string>, how: DiscogsMatch["how"]): Promise<DiscogsMatch | null> {
+async function discogsSearch(fetcher: Fetcher, auth: DiscogsAuth, params: Record<string, string>, how: DiscogsMatch["how"]): Promise<DiscogsMatch | null> {
   const url = `https://api.discogs.com/database/search?${new URLSearchParams({ ...params, per_page: "3" })}`;
   try {
     const res = await fetcher(url, {
       method: "GET",
-      headers: { authorization: `Discogs token=${token}`, "user-agent": USER_AGENT, accept: "application/json" },
+      headers: { authorization: `Discogs key=${auth.key}, secret=${auth.secret}`, "user-agent": USER_AGENT, accept: "application/json" },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!res.ok) return null;
