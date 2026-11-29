@@ -3,10 +3,11 @@
 // over MCP, made independently of the Poppy `ucp` extension: Relay has no Session identity yet,
 // and the UCP extension allows UCP used on its own (UCP 2, 4). Every step lands in a trace.
 
-import { getJson, hasCache, putJson } from "./cache";
-import { inspect } from "./inspect";
-import { USER_AGENT } from "./net";
-import { redactText } from "./redact";
+import { getJson, putJson } from "./cache";
+import { inspectWithRouting } from "./inspect";
+import { type Coverage, Invocation, isLimitError, LimitError, mapLimit, parseBoundedJson, readBounded, STORE_CONCURRENCY } from "./limits";
+import { checkDestination, fetchErrorText, normalizeHost, USER_AGENT } from "./net";
+import { displayUrl, redactText, sanitizeText } from "./redact";
 import type { Fetcher, HttpExchange, Report } from "./types";
 
 type Json = Record<string, unknown>;
@@ -39,6 +40,12 @@ export function platformProfile() {
   };
 }
 const TIMEOUT_MS = 10000;
+/** Largest catalog search response Relay reads from one store (20 products requested). */
+export const MAX_MCP_BYTES = 2 * 1024 * 1024;
+/** Largest Discogs search response Relay reads (3 results requested). */
+export const MAX_DISCOGS_BYTES = 256 * 1024;
+/** Caps on what Relay processes from one catalog response, whatever the store sends back. */
+export const CATALOG_LIMITS = { products: 50, variantsPerProduct: 100, tags: 50, media: 10, barcodes: 10, titleChars: 300, descriptionChars: 5000 } as const;
 
 // ---------- Query parsing ----------
 
@@ -153,7 +160,8 @@ export interface StoreResult {
   storeName: string | null;
   discovery: Pick<Report, "verdict" | "headline" | "declaredVersion" | "chosenVersion" | "fallback" | "signedOutOnly">;
   endpoint: string | null;
-  status: "ok" | "no-ucp" | "no-poppy" | "error";
+  /** `incomplete`: Relay's request budget or deadline ran out before this store was done. */
+  status: "ok" | "no-ucp" | "no-poppy" | "error" | "incomplete";
   note: string;
   exchanges: HttpExchange[];
   found: number;
@@ -166,46 +174,64 @@ export interface SearchResponse {
   stores: StoreResult[];
   listings: Listing[];
   discogs: { enabled: boolean; note: string; exchanges: HttpExchange[] };
+  /** Store entries that weren't valid domains. They are counted, not echoed. */
+  rejectedStores: number;
+  /** Whether every store was searched within the request's limits. */
+  coverage: Coverage & { storesIncomplete: number };
+}
+
+/** What a search keeps about a store between requests: validated routing and a public summary. Never a full trace. */
+interface DiscoveryRecord {
+  host: string;
+  storeName: string | null;
+  discovery: StoreResult["discovery"];
+  /** Validated at discovery and checked again by the destination policy on every use. */
+  mcpEndpoint: string | null;
+  capabilities: string[];
+}
+
+/** Stores a search was asked for: normalized, de-duplicated, capped. Invalid entries are counted, never echoed. */
+export function canonicalStores(raw: string[], max: number): { stores: string[]; invalid: number } {
+  const seen = new Set<string>();
+  let invalid = 0;
+  for (const r of raw) {
+    const n = normalizeHost(r);
+    if ("error" in n) invalid++;
+    else seen.add(n.host);
+  }
+  return { stores: [...seen].sort().slice(0, max), invalid };
 }
 
 export async function searchStores(
   raw: string,
   domains: string[],
-  opts: { fetcher?: Fetcher; profileUrl: string; discogs?: DiscogsAuth; now?: Date },
+  opts: { fetcher?: Fetcher; profileUrl: string; discogs?: DiscogsAuth; now?: Date; invocation?: Invocation },
 ): Promise<SearchResponse> {
   const base = opts.fetcher ?? fetch;
   const now = opts.now ?? new Date();
+  const inv = opts.invocation ?? new Invocation();
+  const fetcher = inv.fetcher(base);
   const query = parseQuery(raw);
-  // Count every outbound request, Cache API calls included, against the Workers per-invocation limit.
-  const budget: Budget = { used: 0 };
-  const fetcher: Fetcher = (url, init) => {
-    budget.used++;
-    return base(url, init);
-  };
-  const cacheCall = () => {
-    if (hasCache()) budget.used++;
-  };
+  const { stores, invalid } = canonicalStores(domains, Number.MAX_SAFE_INTEGER);
 
-  // Discovery documents change rarely: one cache entry holds the whole store set's discovery for an hour.
-  const discoveryKey = `discovery:v2:${domains.map((d) => d.toLowerCase()).sort().join(",")}`;
-  cacheCall();
-  const known = (await getJson<Record<string, Report>>(discoveryKey)) ?? {};
+  // Discovery documents change rarely: one cache entry holds the store set's routing records for an hour.
+  const discoveryKey = `discovery:v3:${stores.join(",")}`;
+  const known = (inv.cacheOp() ? await getJson<Record<string, DiscoveryRecord>>(discoveryKey) : null) ?? {};
   let fresh = false;
-  const discover = async (domain: string): Promise<{ report: Report; cached: boolean }> => {
-    const hit = known[domain.toLowerCase()];
-    if (hit) return { report: hit, cached: true };
-    const report = await inspect(domain, fetcher, now, { fallback04: true, signedOutOnly: true });
-    if (report.verdict !== "error") {
-      known[domain.toLowerCase()] = report;
+  const discover = async (domain: string): Promise<{ record: DiscoveryRecord; cached: boolean; cut: boolean }> => {
+    const hit = known[domain];
+    if (hit && isDiscoveryRecord(hit)) return { record: hit, cached: true, cut: false };
+    const { report, routing, cut } = await inspectWithRouting(domain, base, now, { fallback04: true, signedOutOnly: true, invocation: inv });
+    const record = toRecord(report, routing.mcpEndpoint);
+    // Only complete answers are kept: an error, or a discovery cut short by a limit, is retried next time.
+    if (report.verdict !== "error" && !cut) {
+      known[domain] = record;
       fresh = true;
     }
-    return { report, cached: false };
+    return { record, cached: false, cut };
   };
-  const perStore = await Promise.all(domains.map((d) => searchOne(d, query, fetcher, opts.profileUrl, discover)));
-  if (fresh) {
-    cacheCall();
-    await putJson(discoveryKey, known, 3600);
-  }
+  const perStore = await mapLimit(stores, STORE_CONCURRENCY, (d) => searchOne(d, query, fetcher, opts.profileUrl, discover, inv));
+  if (fresh && inv.cacheOp()) await putJson(discoveryKey, known, 3600);
   const listings = perStore.flatMap((r) => r.listings);
   // Exact title phrase first, then pressing hints matched, then in stock, then cheapest. This orders records, not stores.
   listings.sort(
@@ -215,20 +241,23 @@ export async function searchStores(
       Number(b.available !== false) - Number(a.available !== false) ||
       (a.priceMinor ?? Infinity) - (b.priceMinor ?? Infinity),
   );
-  const discogs = await matchDiscogs(listings, fetcher, opts.discogs, budget, cacheCall);
-  return { query, searchedAt: now.toISOString(), profile: opts.profileUrl, stores: perStore.map((r) => r.store), listings, discogs };
+  const discogs = await matchDiscogs(listings, fetcher, opts.discogs, inv);
+  const storeResults = perStore.map((r) => r.store);
+  return {
+    query,
+    searchedAt: now.toISOString(),
+    profile: opts.profileUrl,
+    stores: storeResults,
+    listings,
+    discogs,
+    rejectedStores: invalid,
+    coverage: { ...inv.coverage(), storesIncomplete: storeResults.filter((st) => st.status === "incomplete").length },
+  };
 }
 
-async function searchOne(
-  domain: string,
-  query: ParsedQuery,
-  fetcher: Fetcher,
-  profileUrl: string,
-  discover: (domain: string) => Promise<{ report: Report; cached: boolean }>,
-): Promise<{ store: StoreResult; listings: Listing[] }> {
-  const { report, cached } = await discover(domain);
-  const store: StoreResult = {
-    store: report.host ?? domain,
+function toRecord(report: Report, mcpEndpoint: string | null): DiscoveryRecord {
+  return {
+    host: report.host ?? "",
     storeName: report.organization?.name ?? null,
     discovery: {
       verdict: report.verdict,
@@ -238,18 +267,47 @@ async function searchOne(
       fallback: report.fallback,
       signedOutOnly: report.signedOutOnly,
     },
-    endpoint: report.ucp?.mcpEndpoint ?? null,
+    mcpEndpoint,
+    capabilities: report.ucp?.capabilities ?? [],
+  };
+}
+
+function isDiscoveryRecord(v: unknown): v is DiscoveryRecord {
+  return isObj(v) && isStr(v.host) && isObj(v.discovery) && Array.isArray(v.capabilities) && (v.mcpEndpoint === null || isStr(v.mcpEndpoint));
+}
+
+async function searchOne(
+  domain: string,
+  query: ParsedQuery,
+  fetcher: Fetcher,
+  profileUrl: string,
+  discover: (domain: string) => Promise<{ record: DiscoveryRecord; cached: boolean; cut: boolean }>,
+  inv: Invocation,
+): Promise<{ store: StoreResult; listings: Listing[] }> {
+  const { record, cached, cut } = await discover(domain);
+  // Revalidated on every use, cached or not: the endpoint must still pass the destination policy.
+  const endpoint = record.mcpEndpoint && checkDestination(record.mcpEndpoint).ok ? record.mcpEndpoint : null;
+  const store: StoreResult = {
+    store: record.host || domain,
+    storeName: record.storeName,
+    discovery: record.discovery,
+    endpoint: endpoint ? displayUrl(endpoint) : null,
     status: "ok",
     note: "",
     exchanges: [],
     found: 0,
   };
-  if (report.verdict !== "usable") {
-    store.status = "no-poppy";
-    store.note = report.headline;
+  if (cut) {
+    store.status = "incomplete";
+    store.note = limitNote(inv);
     return { store, listings: [] };
   }
-  if (!report.ucp?.mcpEndpoint || !report.ucp.capabilities.includes("dev.ucp.shopping.catalog.search")) {
+  if (record.discovery.verdict !== "usable") {
+    store.status = "no-poppy";
+    store.note = record.discovery.headline;
+    return { store, listings: [] };
+  }
+  if (!endpoint || !record.capabilities.includes("dev.ucp.shopping.catalog.search")) {
     store.status = "no-ucp";
     store.note = "The store doesn't offer UCP catalog search over MCP.";
     return { store, listings: [] };
@@ -267,8 +325,18 @@ async function searchOne(
     method: "tools/call",
     params: { name: "search_catalog", arguments: { meta: { "ucp-agent": { profile: profileUrl } }, catalog } },
   };
-  const { exchange, json } = await postJsonRpc(fetcher, report.ucp.mcpEndpoint, body, profileUrl);
+  const { exchange, json, limit } = await postJsonRpc(fetcher, endpoint, body, profileUrl, inv);
   store.exchanges.push(exchange);
+  if (limit && (limit.kind === "budget" || (limit.kind === "deadline" && inv.expired()))) {
+    store.status = "incomplete";
+    store.note = limitNote(inv);
+    return { store, listings: [] };
+  }
+  if (limit) {
+    store.status = "error";
+    store.note = limit.message;
+    return { store, listings: [] };
+  }
   const result = extractResult(json);
   if (!result.ok) {
     store.status = "error";
@@ -277,13 +345,26 @@ async function searchOne(
   }
   const listings = toListings(result.data, store.store, store.storeName ?? store.store, query);
   store.found = listings.length;
-  store.note = `${listings.length} listing${listings.length === 1 ? "" : "s"} from UCP catalog search${report.fallback ? ", found through the 0.4 fallback" : ""}${cached ? " (discovery reused from the last hour)" : ""}.`;
+  store.note = `${listings.length} listing${listings.length === 1 ? "" : "s"} from UCP catalog search${record.discovery.fallback ? ", found through the 0.4 fallback" : ""}${cached ? " (discovery reused from the last hour)" : ""}.`;
   return { store, listings };
 }
 
-async function postJsonRpc(fetcher: Fetcher, url: string, body: unknown, profileUrl: string): Promise<{ exchange: HttpExchange; json: unknown }> {
+function limitNote(inv: Invocation): string {
+  return inv.stoppedBy === "deadline" || (inv.stoppedBy === null && inv.expired())
+    ? `Not searched: Relay's ${Math.round(inv.deadlineMs / 1000)}s time budget for this request ran out first.`
+    : `Not searched: Relay's budget of ${inv.limit} outbound operations for this request ran out first.`;
+}
+
+async function postJsonRpc(
+  fetcher: Fetcher,
+  url: string,
+  body: unknown,
+  profileUrl: string,
+  inv: Invocation,
+): Promise<{ exchange: HttpExchange; json: unknown; limit: LimitError | null }> {
   const started = Date.now();
-  const exchange: HttpExchange = { method: "POST", url, status: null, headers: {}, ms: 0, requestBody: JSON.stringify(body, null, 2) };
+  const exchange: HttpExchange = { method: "POST", url: displayUrl(url), status: null, headers: {}, ms: 0, requestBody: sanitizeText(JSON.stringify(body, null, 2), 4000) };
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
   try {
     const res = await fetcher(url, {
       method: "POST",
@@ -295,21 +376,55 @@ async function postJsonRpc(fetcher: Fetcher, url: string, body: unknown, profile
         "ucp-agent": `profile="${profileUrl}"`,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal,
     });
     exchange.status = res.status;
     const ct = res.headers.get("content-type") ?? "";
-    if (ct) exchange.headers["content-type"] = ct;
-    const text = (await res.text()).slice(0, 2_000_000);
-    const json = parseRpcBody(text, ct);
-    exchange.body = shorten(redactText(json ? JSON.stringify(json) : text));
+    if (ct) exchange.headers["content-type"] = sanitizeText(ct, 200);
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      exchange.ms = Date.now() - started;
+      return { exchange, json: { httpStatus: res.status }, limit: null };
+    }
+    const read = await readBounded(res, MAX_MCP_BYTES, AbortSignal.any([signal, inv.signal]));
     exchange.ms = Date.now() - started;
-    return { exchange, json: json ?? { httpStatus: res.status } };
+    if (!read.ok) {
+      exchange.error = read.error.message;
+      return { exchange, json: null, limit: read.error };
+    }
+    const json = parseRpcBody(read.text, ct);
+    exchange.body = json ? shorten(redactText(JSON.stringify(traceView(json)))) : "[not shown: the body isn't JSON-RPC]";
+    return { exchange, json: json ?? { httpStatus: res.status }, limit: null };
   } catch (err) {
     exchange.ms = Date.now() - started;
-    exchange.error = err instanceof Error ? (err.name === "TimeoutError" ? `Timed out after ${TIMEOUT_MS / 1000}s` : err.message) : String(err);
-    return { exchange, json: null };
+    exchange.error = fetchErrorText(err, TIMEOUT_MS);
+    return { exchange, json: null, limit: isLimitError(err) ? err : null };
   }
+}
+
+/**
+ * A response as the trace shows it. Error text written by the store (JSON-RPC error messages and
+ * data, tool error content, UCP message content) is free-form and can't be reliably redacted, so
+ * it is omitted; codes and the shape stay visible.
+ */
+export function traceView(json: unknown): unknown {
+  if (!isObj(json)) return json;
+  const out: Json = { ...json };
+  if (isObj(json.error)) out.error = { code: typeof json.error.code === "number" ? json.error.code : null, message: OMITTED };
+  if (isObj(json.result)) {
+    const result: Json = { ...json.result };
+    if (result.isError === true && Array.isArray(result.content)) result.content = result.content.map((c) => (isObj(c) ? { type: c.type, text: OMITTED } : OMITTED));
+    if (isObj(result.structuredContent)) result.structuredContent = omitUcpMessages(result.structuredContent);
+    out.result = result;
+  }
+  return out;
+}
+
+const OMITTED = "[omitted: text from the store]";
+
+function omitUcpMessages(data: Json): Json {
+  if (!Array.isArray(data.messages)) return data;
+  return { ...data, messages: data.messages.map((m) => (isObj(m) ? { ...(isStr(m.code) ? { code: m.code } : {}), ...(isStr(m.type) ? { type: m.type } : {}), content: OMITTED } : OMITTED)) };
 }
 
 /** JSON, or the last `data:` event of a Streamable HTTP SSE response. */
@@ -317,24 +432,19 @@ export function parseRpcBody(text: string, contentType: string): unknown {
   if (/event-stream/i.test(contentType) || /^\s*(event|data):/m.test(text)) {
     const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
     for (let i = datas.length - 1; i >= 0; i--) {
-      try {
-        return JSON.parse(datas[i]!);
-      } catch {
-        /* keep looking */
-      }
+      const parsed = parseBoundedJson(datas[i]!);
+      if (parsed.ok) return parsed.value;
     }
     return null;
   }
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
+  const parsed = parseBoundedJson(text);
+  return parsed.ok ? parsed.value : null;
 }
 
 export function extractResult(json: unknown): { ok: true; data: Json } | { ok: false; error: string } {
   if (!isObj(json)) return { ok: false, error: "No JSON-RPC response." };
-  if (isObj(json.error)) return { ok: false, error: `JSON-RPC error ${String(json.error.code ?? "")}: ${String(json.error.message ?? "unknown")}` };
+  // Upstream error text isn't passed through: only a numeric code.
+  if (isObj(json.error)) return { ok: false, error: `The store answered with JSON-RPC error${typeof json.error.code === "number" ? ` ${json.error.code}` : ""}.` };
   if (typeof json.httpStatus === "number") return { ok: false, error: `HTTP ${json.httpStatus} without a JSON-RPC body.` };
   const result = json.result;
   if (!isObj(result)) return { ok: false, error: "The response has no result." };
@@ -342,11 +452,10 @@ export function extractResult(json: unknown): { ok: true; data: Json } | { ok: f
   if (Array.isArray(result.content))
     for (const c of result.content)
       if (isObj(c) && c.type === "text" && isStr(c.text))
-        try {
-          const parsed: unknown = JSON.parse(c.text);
-          if (isObj(parsed)) return checkUcpStatus(parsed);
-        } catch {
-          if (result.isError === true) return { ok: false, error: c.text.slice(0, 300) };
+        {
+          const parsed = parseBoundedJson(c.text);
+          if (parsed.ok && isObj(parsed.value)) return checkUcpStatus(parsed.value);
+          if (!parsed.ok && result.isError === true) return { ok: false, error: "The store's catalog tool reported an error." };
         }
   return { ok: false, error: "The result has no catalog content." };
 }
@@ -354,8 +463,11 @@ export function extractResult(json: unknown): { ok: true; data: Json } | { ok: f
 function checkUcpStatus(data: Json): { ok: true; data: Json } | { ok: false; error: string } {
   const ucp = isObj(data.ucp) ? data.ucp : null;
   if (ucp?.status === "error") {
-    const msgs = Array.isArray(data.messages) ? data.messages.filter(isObj).map((m) => String(m.content ?? m.code ?? "")).join("; ") : "";
-    return { ok: false, error: `UCP error${msgs ? `: ${msgs}` : ""}` };
+    // Only short machine codes are shown, never free-form message content.
+    const codes = Array.isArray(data.messages)
+      ? data.messages.filter(isObj).map((m) => m.code).filter((c): c is string => isStr(c) && /^[A-Za-z0-9_.-]{1,64}$/.test(c)).slice(0, 5)
+      : [];
+    return { ok: false, error: `UCP error${codes.length ? `: ${codes.join(", ")}` : ""}` };
   }
   return { ok: true, data };
 }
@@ -407,27 +519,28 @@ export function formatOf(text: string): Format {
 }
 
 export function toListings(data: Json, store: string, storeName: string, query: ParsedQuery): Listing[] {
-  const products = Array.isArray(data.products) ? data.products.filter(isObj) : [];
+  const L = CATALOG_LIMITS;
+  const products = Array.isArray(data.products) ? data.products.slice(0, L.products).filter(isObj) : [];
   const wanted = words(query.text);
   const wantsCd = /\b(cd|compact disc)\b/i.test(query.raw);
   const out: Listing[] = [];
   for (const p of products) {
-    const title = isStr(p.title) ? p.title : "(untitled)";
+    const title = isStr(p.title) ? sanitizeText(p.title, L.titleChars) : "(untitled)";
     // Relevance: every word of the search must be in the title. Stores' search is broad; Relay is strict.
     const titleWords = new Set(words(title));
     if (!wanted.every((w) => titleWords.has(w))) continue;
-    const description = descText(p.description);
-    const media = Array.isArray(p.media) ? p.media.filter(isObj) : [];
+    const description = descText(p.description).slice(0, L.descriptionChars);
+    const media = Array.isArray(p.media) ? p.media.slice(0, L.media).filter(isObj) : [];
     const image = media.find((m) => isStr(m.url))?.url as string | undefined;
-    const productType = isStr(p.product_type) ? p.product_type : "";
-    const tags = Array.isArray(p.tags) ? p.tags.filter(isStr) : [];
-    const variants = Array.isArray(p.variants) && p.variants.length ? p.variants.filter(isObj) : [{}];
+    const productType = isStr(p.product_type) ? p.product_type.slice(0, 100) : "";
+    const tags = Array.isArray(p.tags) ? p.tags.slice(0, L.tags).filter(isStr).map((t) => t.slice(0, 100)) : [];
+    const variants = Array.isArray(p.variants) && p.variants.length ? p.variants.slice(0, L.variantsPerProduct).filter(isObj) : [{}];
     // Variants of one product collapse into one listing: the cheapest that fits.
     let best: Listing | null = null;
     for (const v of variants) {
       const price = money(v.price) ?? money(isObj(p.price_range) ? p.price_range.min : null);
       if (query.maxPriceMinor != null && price && price.amount > query.maxPriceMinor) continue;
-      const variantTitle = isStr(v.title) && !/^default title$/i.test(v.title) ? v.title : null;
+      const variantTitle = isStr(v.title) && !/^default title$/i.test(v.title) ? sanitizeText(v.title, L.titleChars) : null;
       const format = formatOf([variantTitle, title, productType, ...tags].filter(Boolean).join(" "));
       if (format === "merch" || format === "digital" || format === "cassette" || format === "video") continue;
       if (format === "cd" && !wantsCd) continue;
@@ -440,20 +553,20 @@ export function toListings(data: Json, store: string, storeName: string, query: 
       const missed: string[] = [];
       if (query.minGrade) (grade ? matched : missed).push(grade ? `${grade} (wanted ${query.minGrade} or better)` : `grade (wanted ${query.minGrade} or better)`);
       for (const h of query.hints) (HINT_WORDS[h]!.test(named) || HINT_IN_DESCRIPTION[h]?.test(description) ? matched : missed).push(h);
-      const barcodes = Array.isArray(v.barcodes) ? v.barcodes.map((b) => (isObj(b) ? (b.value ?? b.code ?? b.barcode) : b)).filter(isStr) : [];
+      const barcodes = Array.isArray(v.barcodes) ? v.barcodes.slice(0, L.barcodes).map((b) => (isObj(b) ? (b.value ?? b.code ?? b.barcode) : b)).filter(isStr).map((b) => b.slice(0, 32)) : [];
       const listing: Listing = {
         store,
         storeName,
-        productId: isStr(p.id) ? p.id : "",
-        variantId: isStr(v.id) ? v.id : null,
+        productId: isStr(p.id) ? sanitizeText(p.id, 200) : "",
+        variantId: isStr(v.id) ? sanitizeText(v.id, 200) : null,
         title,
         variantTitle,
         priceMinor: price && price.amount > 0 ? price.amount : null,
-        currency: price?.currency ?? null,
+        currency: price?.currency ? sanitizeText(price.currency, 8) : null,
         available: isObj(v.availability) && typeof v.availability.available === "boolean" ? v.availability.available : null,
-        url: isStr(v.url) ? v.url : isStr(p.url) ? p.url : null,
-        image: image ?? null,
-        sku: isStr(v.sku) ? v.sku : null,
+        url: safeLink(isStr(v.url) ? v.url : isStr(p.url) ? p.url : null),
+        image: safeLink(image ?? null),
+        sku: isStr(v.sku) ? sanitizeText(v.sku, 64) : null,
         barcodes,
         grade,
         matched,
@@ -472,21 +585,29 @@ export function toListings(data: Json, store: string, storeName: string, query: 
   return out;
 }
 
+/** A product or image link as Relay passes it to the page: HTTPS only, cleaned like any shown URL. */
+function safeLink(u: string | null): string | null {
+  if (!u) return null;
+  try {
+    if (new URL(u).protocol !== "https:") return null;
+  } catch {
+    return null;
+  }
+  return displayUrl(u);
+}
+
 function shorten(t: string): string {
   return t.length > 8000 ? `${t.slice(0, 8000)}\n… (${t.length - 8000} more characters not shown)` : t;
 }
 
 // ---------- Discogs ----------
 
-/** Workers on the free plan may make 50 outbound requests per invocation; keep a margin. */
-const REQUEST_BUDGET = 46;
-interface Budget {
-  used: number;
-}
-
 const DISCOGS_LOOKUPS = 6;
-const DISCOGS_CACHE_KEY = "discogs:answers:v1";
+/** v2: entries from before sanitized caching are never read again. */
+const DISCOGS_CACHE_KEY = "discogs:answers:v2";
 const DISCOGS_GAP_MS = 300;
+/** The only origin that ever receives Relay's Discogs credentials. */
+export const DISCOGS_API_ORIGIN = "https://api.discogs.com";
 const DISCOGS_HEADERS = ["x-discogs-ratelimit", "x-discogs-ratelimit-used", "x-discogs-ratelimit-remaining", "retry-after"];
 
 /** Relay's own Discogs application credentials (consumer key and secret), used for database search only. */
@@ -523,8 +644,7 @@ async function matchDiscogs(
   listings: Listing[],
   fetcher: Fetcher,
   auth: DiscogsAuth | undefined,
-  budget: Budget,
-  cacheCall: () => void,
+  inv: Invocation,
 ): Promise<{ enabled: boolean; note: string; exchanges: HttpExchange[] }> {
   const exchanges: HttpExchange[] = [];
   for (const l of listings) {
@@ -534,28 +654,29 @@ async function matchDiscogs(
   if (!auth?.key || !auth.secret) return { enabled: false, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead.", exchanges };
 
   // Discogs answers (misses too) are kept for a day in one cache entry, so repeat searches cost Discogs nothing.
-  cacheCall();
-  const answers = (await getJson<Record<string, DiscogsMatch | null>>(DISCOGS_CACHE_KEY)) ?? {};
+  const cachedAnswers = inv.cacheOp() ? await getJson<Record<string, unknown>>(DISCOGS_CACHE_KEY) : null;
+  const answers: Record<string, DiscogsMatch | null> = {};
+  for (const [k, v] of Object.entries(cachedAnswers ?? {})) if (v === null || isDiscogsMatch(v)) answers[k] = v;
   let fresh = false;
-  const state = { limited: false, calls: 0, budgetHit: false };
+  const state = { limited: false, calls: 0, budgetHit: false, redirected: false };
   const seen = new Map<string, DiscogsMatch | null>();
   const lookup = async (key: string, params: Record<string, string>, how: DiscogsMatch["how"]) => {
     if (seen.has(key)) return seen.get(key)!;
-    const url = `https://api.discogs.com/database/search?${new URLSearchParams({ ...params, per_page: "3" })}`;
+    const url = `${DISCOGS_API_ORIGIN}/database/search?${new URLSearchParams({ ...params, per_page: "3" })}`;
     if (url in answers) {
       const m = answers[url] ?? null;
-      exchanges.push({ method: "GET", url, status: 200, headers: { "x-relay-cache": "hit" }, ms: 0, body: m ? `cached: ${m.title ?? m.releaseId}` : "cached: no match" });
+      exchanges.push({ method: "GET", url: displayUrl(url), status: 200, headers: { "x-relay-cache": "hit" }, ms: 0, body: m ? `cached: ${m.title ?? m.releaseId}` : "cached: no match" });
       seen.set(key, m);
       return m;
     }
-    if (state.limited || state.calls >= DISCOGS_LOOKUPS) return null;
+    if (state.limited || state.redirected || state.calls >= DISCOGS_LOOKUPS) return null;
     // Leave room for the cache write at the end.
-    if (budget.used + 2 > REQUEST_BUDGET) {
+    if (inv.used + 2 > inv.limit || inv.expired()) {
       state.budgetHit = true;
       return null;
     }
-    if (state.calls++ > 0) await new Promise((r) => setTimeout(r, DISCOGS_GAP_MS));
-    const r = await discogsFetch(fetcher, auth, url, how, exchanges, state);
+    if (state.calls++ > 0) await new Promise((r) => setTimeout(r, Math.min(DISCOGS_GAP_MS, inv.remainingMs())));
+    const r = await discogsFetch(fetcher, auth, url, how, exchanges, state, inv);
     if (r.ok) {
       answers[url] = r.match;
       fresh = true;
@@ -577,21 +698,24 @@ async function matchDiscogs(
     }
     if (m) l.discogs = m;
   }
-  if (fresh) {
-    cacheCall();
-    await putJson(DISCOGS_CACHE_KEY, answers, 86400);
-  }
+  if (fresh && inv.cacheOp()) await putJson(DISCOGS_CACHE_KEY, answers, 86400);
   const matched = listings.filter((l) => l.discogs?.releaseId).length;
   const rest = `${listings.length - matched} listing${listings.length - matched === 1 ? "" : "s"} link to a Discogs search instead (matched ${matched})`;
   return {
     enabled: true,
-    note: state.limited
-      ? `Discogs is rate-limiting right now, so ${rest}. Discogs counts requests per network address, and Cloudflare Workers share theirs, so this depends on other traffic too.`
-      : state.budgetHit
-        ? `Relay ran out of outbound requests for this search (Cloudflare allows 50), so ${rest}. A repeat search reuses cached discovery and does better.`
-        : `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then artist and title for exact titles; title matches are a best guess).`,
+    note: state.redirected
+      ? `Discogs answered with a redirect, which Relay doesn't follow with its credentials, so ${rest}.`
+      : state.limited
+        ? `Discogs is rate-limiting right now, so ${rest}. Discogs counts requests per network address, and Cloudflare Workers share theirs, so this depends on other traffic too.`
+        : state.budgetHit
+          ? `Relay ran out of outbound requests or time for this search, so ${rest}. A repeat search reuses cached discovery and does better.`
+          : `Matched ${matched} of ${listings.length} listings to Discogs releases (barcode first, then artist and title for exact titles; title matches are a best guess).`,
     exchanges,
   };
+}
+
+function isDiscogsMatch(v: unknown): v is DiscogsMatch {
+  return isObj(v) && (v.releaseId === null || typeof v.releaseId === "number") && isStr(v.url) && (v.title === null || isStr(v.title)) && isStr(v.how);
 }
 
 async function discogsFetch(
@@ -600,39 +724,74 @@ async function discogsFetch(
   url: string,
   how: DiscogsMatch["how"],
   exchanges: HttpExchange[],
-  state: { limited: boolean },
+  state: { limited: boolean; redirected: boolean },
+  inv: Invocation,
 ): Promise<{ ok: boolean; match: DiscogsMatch | null }> {
   const started = Date.now();
   // The key and secret go in a header, never in the URL, so the trace can show the URL as is.
-  const exchange: HttpExchange = { method: "GET", url, status: null, headers: {}, ms: 0 };
+  const exchange: HttpExchange = { method: "GET", url: displayUrl(url), status: null, headers: {}, ms: 0 };
   exchanges.push(exchange);
+  // Credentials only ever go to the fixed Discogs API origin, over HTTPS.
+  let origin: string | null = null;
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    /* handled below */
+  }
+  if (origin !== DISCOGS_API_ORIGIN) {
+    exchange.error = "Relay only sends its Discogs credentials to the Discogs API.";
+    return { ok: false, match: null };
+  }
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
   try {
     const res = await fetcher(url, {
       method: "GET",
+      // Never follow a redirect: it would carry the Authorization header somewhere else.
+      redirect: "manual",
       headers: { authorization: `Discogs key=${auth.key}, secret=${auth.secret}`, "user-agent": USER_AGENT, accept: "application/json" },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal,
     });
     exchange.status = res.status;
-    exchange.ms = Date.now() - started;
     for (const h of DISCOGS_HEADERS) {
       const v = res.headers.get(h);
-      if (v) exchange.headers[h] = v;
+      if (v) exchange.headers[h] = sanitizeText(v, 40);
     }
-    const text = await res.text();
-    if (res.status === 429) state.limited = true;
-    if (!res.ok) {
-      exchange.body = shorten(redactText(text));
+    // Workers return the 3xx itself under redirect: "manual". Status 0 (an opaque redirect in other
+    // runtimes) and a response that was somehow followed are refused the same way.
+    if ((res.status >= 300 && res.status < 400) || res.status === 0 || res.redirected) {
+      await res.body?.cancel().catch(() => {});
+      state.redirected = true;
+      exchange.ms = Date.now() - started;
+      exchange.error = "Discogs answered with a redirect; Relay doesn't follow it with credentials.";
       return { ok: false, match: null };
     }
-    const j: unknown = JSON.parse(text);
-    const results = isObj(j) && Array.isArray(j.results) ? j.results.filter(isObj) : [];
-    exchange.body = `${results.length} result(s)${results[0] ? `; first: ${String(results[0].title ?? "")} (${String(results[0].id ?? "")})` : ""}`;
+    if (res.status === 429) state.limited = true;
+    const read = await readBounded(res, MAX_DISCOGS_BYTES, AbortSignal.any([signal, inv.signal]));
+    exchange.ms = Date.now() - started;
+    if (!read.ok) {
+      exchange.error = read.error.message;
+      return { ok: false, match: null };
+    }
+    if (!res.ok) {
+      // A Relay-written summary, not the upstream body.
+      exchange.body = res.status === 429 ? "Discogs: too many requests." : `Discogs answered HTTP ${res.status}.`;
+      return { ok: false, match: null };
+    }
+    const parsed = parseBoundedJson(read.text);
+    if (!parsed.ok) {
+      exchange.error = "Discogs sent a body that isn't valid JSON.";
+      return { ok: false, match: null };
+    }
+    const j = parsed.value;
+    const results = isObj(j) && Array.isArray(j.results) ? j.results.slice(0, 3).filter(isObj) : [];
     const first = results[0];
-    if (!first || typeof first.id !== "number") return { ok: true, match: null };
-    return { ok: true, match: { releaseId: first.id, url: `https://www.discogs.com/release/${first.id}`, title: isStr(first.title) ? first.title : null, how } };
+    const title = first && isStr(first.title) ? sanitizeText(first.title, 300) : null;
+    exchange.body = `${results.length} result(s)${first ? `; first: ${title ?? ""} (${typeof first.id === "number" ? first.id : ""})` : ""}`;
+    if (!first || typeof first.id !== "number" || !Number.isSafeInteger(first.id) || first.id <= 0) return { ok: true, match: null };
+    return { ok: true, match: { releaseId: first.id, url: `https://www.discogs.com/release/${first.id}`, title, how } };
   } catch (err) {
     exchange.ms = Date.now() - started;
-    exchange.error = err instanceof Error ? err.message : String(err);
+    exchange.error = fetchErrorText(err, TIMEOUT_MS);
     return { ok: false, match: null };
   }
 }

@@ -2,7 +2,9 @@
 // Every request is a plain GET to a public discovery URL. Relay sends no Session header,
 // no token, and no credentials, and it never calls an endpoint that acts on anything.
 
-import { getOnce, hostBlockReason, normalizeHost, parseJsonObject } from "./net";
+import { Invocation } from "./limits";
+import { checkDestination, getOnce, normalizeHost, parseJsonObject } from "./net";
+import { displayUrl, sanitizeText } from "./redact";
 import { compatible, DEVICE_GRANT, IMPLEMENTED, LEGACY, parseVersion, SPEC_URL, SPEC_VERSION } from "./spec";
 import type { Channel, Check, Fetcher, Level, Report, SignIn, Step, UcpInfo } from "./types";
 import { isHttpsUrl, servedDomain, validateDocument } from "./validate";
@@ -28,6 +30,13 @@ export interface InspectOptions {
   fallback04?: boolean;
   /** Skip issuer discovery (steps 4 and 5). Signed-out search doesn't need it, and it saves two requests per Company. */
   signedOutOnly?: boolean;
+  /** The invocation's limits. Callers that share a budget pass theirs; otherwise inspect makes its own. */
+  invocation?: Invocation;
+}
+
+/** Validated data for making further requests, kept apart from the public report. */
+export interface Routing {
+  mcpEndpoint: string | null;
 }
 
 /** 1.0 rules that 0.4 didn't have. Under the 0.4 fallback they're reported, not failed. */
@@ -36,8 +45,24 @@ const NEW_IN_1_0 = new Set(["agent.description"]);
 const SIGN_IN_ONLY = new Set(["ucp.pkjwt", "ucp.direct"]);
 
 export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date = new Date(), opts: InspectOptions = {}): Promise<Report> {
+  return (await inspectWithRouting(input, fetcher, now, opts)).report;
+}
+
+/**
+ * Inspect a domain. `base` is the raw fetcher: every request goes through the invocation's
+ * destination policy, budget, and deadline. The report is sanitized before it is returned;
+ * `routing` holds the validated endpoint a caller may use next.
+ */
+export async function inspectWithRouting(
+  input: string,
+  base: Fetcher = fetch,
+  now: Date = new Date(),
+  opts: InspectOptions = {},
+): Promise<{ report: Report; routing: Routing; cut: boolean }> {
+  const fetcher = (opts.invocation ?? new Invocation()).fetcher(base);
+  const routing: Routing = { mcpEndpoint: null };
   const report: Report = {
-    input,
+    input: "",
     host: null,
     inspectedAt: now.toISOString(),
     spec: { version: SPEC_VERSION, url: SPEC_URL },
@@ -57,15 +82,18 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
   };
   const finish = () => {
     for (const s of report.steps) for (const c of s.checks) report.counts[c.level]++;
-    return report;
+    const cut = report.steps.some((s) => s.exchanges.some((e) => e.error?.startsWith("Relay stopped")));
+    return { report: sanitizeReport(report), routing, cut };
   };
 
   const norm = normalizeHost(input);
   if ("error" in norm) {
+    // Rejected input is never echoed back.
     report.headline = norm.error;
     return finish();
   }
   report.host = norm.host;
+  report.input = norm.host;
 
   // Step 1: fetch the document, following redirects by hand (spec 3).
   const fetchStep = new StepBuilder("Fetch /.well-known/poppy.json");
@@ -79,16 +107,25 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
       fetchStep.add("fetch.redirect.nolocation", "fail", `HTTP ${fetched.response.status} without a Location header.`, "3");
       break;
     }
-    const next = new URL(location, url);
+    let next: URL;
+    try {
+      next = new URL(location, url);
+    } catch {
+      fetchStep.add("fetch.redirect.invalid", "fail", "The redirect's Location isn't a valid URL.", "3");
+      report.verdict = "not-usable";
+      report.headline = "poppy.json redirects to an invalid URL, so a Personal Agent must stop there.";
+      return finish();
+    }
     if (next.protocol !== "https:") {
-      fetchStep.add("fetch.redirect.https", "fail", `Redirect to ${next.href} isn't HTTPS. Every redirect must be to an HTTPS URL.`, "3");
+      fetchStep.add("fetch.redirect.https", "fail", `Redirect to ${displayUrl(next.href)} isn't HTTPS. Every redirect must be to an HTTPS URL.`, "3");
       report.verdict = "not-usable";
       report.headline = "poppy.json redirects to a non-HTTPS URL, so a Personal Agent must stop there.";
       return finish();
     }
-    const blocked = hostBlockReason(next.hostname);
-    if (blocked) {
-      fetchStep.add("fetch.redirect.address", "fail", `Redirect to ${next.host}: ${blocked}`, "3");
+    // The same destination policy as every other request: userinfo, ports, IP literals, local names.
+    const dest = checkDestination(next.href);
+    if (!dest.ok) {
+      fetchStep.add("fetch.redirect.address", "fail", `Redirect to ${next.hostname}: ${dest.reason}`, "3");
       report.verdict = "not-usable";
       report.headline = "poppy.json redirects somewhere a Personal Agent must not connect to.";
       return finish();
@@ -98,7 +135,7 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
       report.headline = "Too many redirects.";
       return finish();
     }
-    fetchStep.add("fetch.redirect", "info", `Redirected to ${next.href}.`, "3");
+    fetchStep.add("fetch.redirect", "info", `Redirected to ${displayUrl(next.href)}.`, "3");
     url = next;
     fetched = await getOnce(fetcher, url.href);
     fetchStep.step.exchanges.push(fetched.exchange);
@@ -157,7 +194,7 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
   if (parseVersion(parsed.protocol_version)) candidates.push({ version: parsed.protocol_version as string, url: null });
   if (isObj(parsed.supported_versions))
     for (const [v, u] of Object.entries(parsed.supported_versions))
-      if (parseVersion(v) && isHttpsUrl(u) && servedDomain(new URL(u)).toLowerCase() === servedHost.toLowerCase())
+      if (parseVersion(v) && isHttpsUrl(u) && checkDestination(u).ok && servedDomain(new URL(u)).toLowerCase() === servedHost.toLowerCase())
         candidates.push({ version: v, url: u });
   const usable = candidates
     .filter((c) => implemented.some((i) => compatible(parseVersion(c.version)!, i)))
@@ -237,6 +274,7 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
   let ucpCapabilities: string[] = [];
   if ("ucp" in extensions || agentEntries.some((p) => p.type === "ucp")) {
     report.ucp = await checkUcp(fetcher, report, orgDomain, extensions, agentEntries, signIn, authMethods);
+    routing.mcpEndpoint = report.ucp?.mcpEndpoint ?? null;
     ucpCapabilities = report.ucp?.capabilities ?? [];
   }
 
@@ -481,8 +519,12 @@ async function checkUcp(
           }
   }
   const shopping = Array.isArray(services["dev.ucp.shopping"]) ? services["dev.ucp.shopping"].filter(isObj) : [];
-  const mcpBinding = shopping.find((b) => b.transport === "mcp" && isHttpsUrl(b.endpoint));
+  // The MCP endpoint is chosen from the profile, so it must pass the destination policy before Relay uses it.
+  const mcpBindings = shopping.filter((b) => b.transport === "mcp" && isHttpsUrl(b.endpoint));
+  const mcpBinding = mcpBindings.find((b) => checkDestination(b.endpoint as string).ok);
   const shoppingMcp = mcpBinding ? (mcpBinding.endpoint as string) : null;
+  if (mcpBindings.length && !mcpBinding)
+    step.add("ucp.mcp.blocked", "warn", "The catalog's MCP endpoint points somewhere Relay doesn't connect to (an IP address, a port, credentials in the URL, or a local name).", "UCP 2");
   if (serviceLines.length) step.add("ucp.services", "info", `Services: ${serviceLines.join("; ")}.`, "UCP 3");
   const elsewhere = [...hosts].filter((h) => h.toLowerCase() !== domain);
   if (elsewhere.length)
@@ -519,4 +561,54 @@ function signedOutSummary(channels: Channel[], ucpCapabilities: string[]): strin
   }
   for (const cap of ucpCapabilities) if (UCP_SIGNED_OUT[cap]) out.push(UCP_SIGNED_OUT[cap]);
   return out;
+}
+
+/**
+ * The public projection of a report, applied before it leaves `inspect`: every string that can
+ * carry an upstream value is redacted, URLs lose userinfo, fragments, and sensitive query values,
+ * and free text is length-capped. Routing data is kept separately and is not affected.
+ */
+function sanitizeReport(r: Report): Report {
+  const t = (s: string) => sanitizeText(s);
+  const u = (s: string) => displayUrl(s);
+  return {
+    ...r,
+    host: r.host,
+    headline: t(r.headline),
+    declaredVersion: r.declaredVersion == null ? null : sanitizeText(r.declaredVersion, 40),
+    chosenVersion: r.chosenVersion,
+    organization: r.organization
+      ? {
+          ...(isStr(r.organization.name) ? { name: sanitizeText(r.organization.name, 200) } : {}),
+          ...(isStr(r.organization.domain) ? { domain: sanitizeText(r.organization.domain, 253) } : {}),
+        }
+      : null,
+    signIn: r.signIn ? { ...r.signIn, issuer: r.signIn.issuer == null ? null : u(r.signIn.issuer), scopes: r.signIn.scopes.slice(0, 100).map((x) => sanitizeText(x, 100)) } : null,
+    channels: r.channels.slice(0, 100).map((c) => ({
+      ...c,
+      type: sanitizeText(c.type, 100),
+      ...(c.url != null ? { url: u(c.url) } : {}),
+      ...(c.description != null ? { description: t(c.description) } : {}),
+      ...(c.note != null ? { note: t(c.note) } : {}),
+    })),
+    signedOut: r.signedOut.map(t),
+    steps: r.steps.map((s) => ({
+      ...s,
+      checks: s.checks.map((c) => ({ ...c, message: t(c.message) })),
+      exchanges: s.exchanges.map((e) => ({
+        ...e,
+        url: u(e.url),
+        headers: Object.fromEntries(Object.entries(e.headers).map(([k, v]) => [k, k === "location" ? (v.startsWith("[") ? v : u(v)) : sanitizeText(v, 300)])),
+        ...(e.error != null ? { error: t(e.error) } : {}),
+      })),
+    })),
+    ucp: r.ucp
+      ? {
+          profileUrl: u(r.ucp.profileUrl),
+          version: r.ucp.version == null ? null : sanitizeText(r.ucp.version, 40),
+          capabilities: r.ucp.capabilities.slice(0, 100).map((x) => sanitizeText(x, 100)),
+          mcpEndpoint: r.ucp.mcpEndpoint == null ? null : u(r.ucp.mcpEndpoint),
+        }
+      : null,
+  };
 }

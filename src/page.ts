@@ -215,11 +215,13 @@ async function runSample() {
   } finally { busy(false); }
 }
 function renderSample(s) {
-  const published = s.domains - (s.verdicts["not-found"] || 0) - (s.verdicts["error"] || 0);
+  const skipped = (s.coverage && s.coverage.domainsIncomplete) || 0;
+  const published = s.domains - skipped - (s.verdicts["not-found"] || 0) - (s.verdicts["error"] || 0);
   const wrap = el("div");
   wrap.append(el("div", { class: "panel verdict not-usable" },
     el("h2", { text: published + " of " + s.domains + " record-store domains publish poppy.json" }),
     el("p", { text: "Usable by a 1.0 personal agent: " + (s.verdicts["usable"] || 0) + ". Declared versions: " + Object.entries(s.declaredVersions).map(([v, n]) => v + " (" + n + ")").join(", ") + "." }),
+    skipped ? el("p", { class: "ref", text: "Partial: " + skipped + " domain" + (skipped === 1 ? " was" : "s were") + " not inspected because this request hit Relay's limits. They are left out of the tally." }) : null,
   ));
   const t = el("table", {}, el("tr", {}, el("th", { text: "Finding" }), el("th", { text: "Docs" }), el("th", { text: "Spec" })));
   for (const f of s.findings) t.append(el("tr", {}, el("td", {}, el("span", { class: "tag " + f.level, text: f.level }), " ", rich(f.example), f.advisory ? el("span", { class: "advisory", text: "advisory" }) : null), el("td", { text: f.count + "/" + published }), el("td", {}, refLink(f.ref))));
@@ -262,7 +264,8 @@ function renderSearch(r) {
   wrap.append(el("div", { class: "panel verdict " + (r.listings.length ? "usable" : "not-found") },
     el("h2", { text: r.listings.length + " listing" + (r.listings.length === 1 ? "" : "s") + " from " + ok + " of " + r.stores.length + " stores" }),
     el("p", { text: parsed }),
-    el("p", { class: "ref", text: r.discogs.note })));
+    el("p", { class: "ref", text: r.discogs.note }),
+    r.coverage && !r.coverage.complete ? el("p", { class: "ref", text: "Partial: " + r.coverage.storesIncomplete + " store" + (r.coverage.storesIncomplete === 1 ? " wasn't" : "s weren't") + " searched because this request hit Relay's limits." }) : null));
   if (r.listings.length) {
     const ul = el("ul", { class: "results" });
     for (const l of r.listings) {

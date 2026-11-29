@@ -30,7 +30,7 @@ Results are listed cheapest first. The per-store trace is in alphabetical order 
 
 The result is one of: **usable** by a 1.0 Personal Agent, **not usable**, **not found**, or **error**. Alongside it, Relay lists the channels the Company advertises, its sign-in options, and what an agent could do without signing the User in.
 
-Every response body Relay shows is redacted first: values under token-, secret-, and key-like names, JWTs, bearer strings, and private JWK members. Cookies are never kept.
+Every response body Relay shows is redacted first: values under token-, secret-, and key-like names (including inside arrays and JSON embedded in text), JWTs, bearer strings, and private JWK members (EC, OKP, symmetric, and RSA). URLs in traces lose userinfo, fragments, and sensitive query values. Upstream error text isn't passed through; Relay writes its own messages. Cookies are never kept. Redaction is pattern- and name-based, so it can't promise to recognize every secret.
 
 ## Use it
 
@@ -42,9 +42,36 @@ Live: **https://relay.runoutlabs.ai** ([record-store sample](https://relay.runou
 - Inspect with the 0.4 fallback: `/api/inspect?domain=example.com&fallback=0.4`
 - Sample: `GET /api/sample` inspects the record-store sample in `src/sample.ts` and returns an aggregate tally only. It counts how often each finding appears; it doesn't rank stores.
 
-Results are cached for five minutes so a demo doesn't hit the same store repeatedly.
+Results are cached for five minutes so a demo doesn't hit the same store repeatedly. Cache keys use only the effective inputs (normalized domain, fallback flag, query, and the normalized, de-duplicated store list), so extra query parameters don't bypass the cache. `HEAD` is refused with `405` on the three API routes above, since answering it would mean doing the work.
+
+API responses note:
+
+- `report.input` is the normalized domain, and empty when the input was rejected. Rejected input is never echoed.
+- Search and sample responses carry `coverage`: whether all work finished within the request's limits, which limit stopped it (`budget` or `deadline`), and how many operations were used. A store cut short has `status: "incomplete"`; search also reports `rejectedStores`, the number of `stores` entries that weren't valid domains.
+
+## Limits and outbound requests
+
+Every outbound request goes through one wrapper (`Invocation.fetcher` in `src/limits.ts`), which applies, in order:
+
+1. **Destination policy** (`checkDestination` in `src/net.ts`): HTTPS, default port, no userinfo, a domain name rather than an IP literal in any form the URL parser accepts, and no local or internal names. A refused destination is never contacted. This checks names only; Relay can't see what a name resolves to.
+2. **Budget**: at most 46 outbound operations per request, counting fetch attempts and Cache API reads and writes. Each one is reserved before it starts.
+3. **Deadline**: 20 seconds for the request's outbound work. Each request also has its own timeout (8s for discovery, 10s for catalog and Discogs).
+
+Stores, and sample domains, are worked on four at a time. Response bodies are read as a stream with byte caps (512 KiB for discovery documents, 2 MiB for a catalog search, 256 KiB for Discogs), and parsed JSON may be nested at most 64 levels. From one catalog response Relay processes at most 50 products and 100 variants per product.
+
+| Request | Where | Notes |
+|---|---|---|
+| `poppy.json` and each redirect hop | `src/inspect.ts` | Redirects followed by hand, at most 5, each checked by the destination policy |
+| `supported_versions` document | `src/inspect.ts` | Same host only, no redirects |
+| Protected resource and issuer metadata | `src/inspect.ts` | Inspector and sample only; search skips them |
+| UCP profile | `src/inspect.ts` | Same host, no redirects |
+| Catalog search (MCP `POST`) | `src/search.ts` | Endpoint from the UCP profile, checked when chosen and again on every use, including from cache; redirects not followed |
+| Discogs search | `src/search.ts` | Only to `https://api.discogs.com`, the one destination that receives Relay's Discogs credentials; redirects never followed |
+| Cache reads and writes | `src/index.ts`, `src/search.ts` | Counted in the budget; only complete, sanitized results are written |
 
 ## Develop
+
+Node `^22.12.0 || ^24.0.0 || >=26.0.0` (22.12.0 at minimum). That's the range the locked Wrangler, Miniflare, and Vitest versions support together.
 
 ```sh
 npm install

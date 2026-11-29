@@ -40,7 +40,9 @@ describe("JSON-RPC responses", () => {
 
   it("surfaces JSON-RPC and UCP errors", () => {
     expect(extractResult({ jsonrpc: "2.0", id: 1, error: { code: -32001, message: "invalid_profile_url" } })).toMatchObject({ ok: false });
-    expect(extractResult({ result: { structuredContent: { ucp: { status: "error" }, messages: [{ content: "nope" }] } } })).toMatchObject({ ok: false, error: "UCP error: nope" });
+    // Free-form message content isn't passed through; short machine codes are.
+    expect(extractResult({ result: { structuredContent: { ucp: { status: "error" }, messages: [{ content: "nope" }] } } })).toMatchObject({ ok: false, error: "UCP error" });
+    expect(extractResult({ result: { structuredContent: { ucp: { status: "error" }, messages: [{ code: "invalid_query", content: "nope" }] } } })).toMatchObject({ ok: false, error: "UCP error: invalid_query" });
   });
 });
 

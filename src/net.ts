@@ -1,11 +1,13 @@
 // Fetching public discovery URLs: HTTPS only, no private addresses, nothing sent but a GET.
 
-import { redactText } from "./redact";
+import { isLimitError, parseBoundedJson, readBounded } from "./limits";
+import { displayUrl, redactText } from "./redact";
 import type { Fetcher, HttpExchange } from "./types";
 
 export const USER_AGENT = "RunoutRelay/0.1 (+https://github.com/barkingspud/relay)";
 const TIMEOUT_MS = 8000;
-const MAX_BODY_BYTES = 512 * 1024;
+/** Largest discovery document (poppy.json, metadata, UCP profile) Relay reads. */
+export const MAX_DISCOVERY_BYTES = 512 * 1024;
 const SHOWN_BODY_CHARS = 6000;
 const KEPT_HEADERS = ["content-type", "location", "cache-control", "content-length", "access-control-allow-origin"];
 
@@ -33,6 +35,29 @@ export function normalizeHost(input: string): { host: string } | { error: string
   return { host };
 }
 
+/**
+ * The one destination policy for every outbound request: HTTPS, the default port, no userinfo,
+ * a domain name (never an IP literal in any spelling the URL parser accepts), and no local or
+ * internal names. The URL parser canonicalizes the host first, so decimal, hex, and octal IPv4
+ * forms become dotted quads and are refused like any other IP literal.
+ * This is a check on the name only: Relay can't see what the name resolves to, so it doesn't
+ * by itself stop a public name that resolves to a private address.
+ */
+export function checkDestination(raw: string): { ok: true; url: URL } | { ok: false; reason: string } {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { ok: false, reason: "not a valid URL." };
+  }
+  if (url.protocol !== "https:") return { ok: false, reason: "only HTTPS URLs are allowed." };
+  if (url.username || url.password) return { ok: false, reason: "URLs with credentials in them are not allowed." };
+  if (url.port) return { ok: false, reason: "only the default HTTPS port is allowed." };
+  const reason = hostBlockReason(url.hostname);
+  if (reason) return { ok: false, reason };
+  return { ok: true, url };
+}
+
 export function hostBlockReason(host: string): string | null {
   const h = host.toLowerCase().replace(/\.$/, "");
   if (/^\[.*\]$/.test(h) || /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(":")) {
@@ -55,37 +80,59 @@ export interface Fetched {
 /** One GET, never following redirects itself. The caller decides what a redirect means. */
 export async function getOnce(fetcher: Fetcher, url: string): Promise<Fetched> {
   const started = Date.now();
-  const exchange: HttpExchange = { method: "GET", url, status: null, headers: {}, ms: 0 };
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const exchange: HttpExchange = { method: "GET", url: displayUrl(url), status: null, headers: {}, ms: 0 };
   try {
     const response = await fetcher(url, {
       method: "GET",
       redirect: "manual",
       headers: { accept: "application/json", "user-agent": USER_AGENT },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal,
     });
     exchange.status = response.status;
     for (const name of KEPT_HEADERS) {
       const value = response.headers.get(name);
-      if (value) exchange.headers[name] = value;
+      if (value) exchange.headers[name] = name === "location" ? displayLocation(value, url) : value;
     }
     let text: string | null = null;
     if (response.status < 300 || response.status >= 400) {
-      text = await readCapped(response);
-      exchange.body = shorten(redactText(prettyIfJson(text)));
+      const body = await readBounded(response, MAX_DISCOVERY_BYTES, signal);
+      if (!body.ok) {
+        // An oversized or unreadable body is a failed fetch, never a partial document.
+        exchange.error = body.error.message;
+        exchange.ms = Date.now() - started;
+        return { exchange, response: null, text: null };
+      }
+      text = body.text;
+      // Error pages are free-form upstream text; the status says what Relay needs.
+      exchange.body = response.status >= 400 ? `[not shown: HTTP ${response.status} response body]` : shorten(redactText(prettyIfJson(text)));
+    } else {
+      await response.body?.cancel().catch(() => {});
     }
     exchange.ms = Date.now() - started;
     return { exchange, response, text };
   } catch (err) {
     exchange.ms = Date.now() - started;
-    exchange.error = err instanceof Error && err.name === "TimeoutError" ? `Timed out after ${TIMEOUT_MS / 1000}s` : errorText(err);
+    exchange.error = fetchErrorText(err, TIMEOUT_MS);
     return { exchange, response: null, text: null };
   }
 }
 
-async function readCapped(response: Response): Promise<string> {
-  const buf = await response.arrayBuffer();
-  const bytes = buf.byteLength > MAX_BODY_BYTES ? buf.slice(0, MAX_BODY_BYTES) : buf;
-  return new TextDecoder().decode(bytes);
+/** A Location header as shown in a trace: resolved against the request and cleaned like any URL. */
+function displayLocation(value: string, base: string): string {
+  try {
+    return displayUrl(new URL(value, base).href);
+  } catch {
+    return "[unparseable URL]";
+  }
+}
+
+/** Relay-written text for a failed fetch. Runtime error messages are not passed through. */
+export function fetchErrorText(err: unknown, timeoutMs: number): string {
+  if (isLimitError(err)) return err.message;
+  if (err instanceof Error && err.name === "TimeoutError") return `Timed out after ${timeoutMs / 1000}s`;
+  if (err instanceof Error && err.name === "AbortError") return "The request was cancelled.";
+  return "Network error";
 }
 
 function prettyIfJson(text: string): string {
@@ -101,17 +148,10 @@ function shorten(text: string): string {
   return `${text.slice(0, SHOWN_BODY_CHARS)}\n… (${text.length - SHOWN_BODY_CHARS} more characters not shown)`;
 }
 
-function errorText(err: unknown): string {
-  if (err instanceof Error) return err.message || err.name;
-  return String(err);
-}
-
 export function parseJsonObject(text: string | null): Record<string, unknown> | null {
   if (text == null) return null;
-  try {
-    const v: unknown = JSON.parse(text);
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+  const parsed = parseBoundedJson(text);
+  if (!parsed.ok) return null;
+  const v = parsed.value;
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }

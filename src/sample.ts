@@ -3,7 +3,8 @@
 // would actually use. The sample report is aggregate only: it describes what the spec meets in
 // the wild, and never grades a store or a platform.
 
-import { inspect } from "./inspect";
+import { inspectWithRouting } from "./inspect";
+import { type Coverage, Invocation, mapLimit, STORE_CONCURRENCY } from "./limits";
 import type { Fetcher, Level, Report } from "./types";
 
 export const SAMPLE_DOMAINS = [
@@ -28,14 +29,20 @@ export interface SampleSummary {
   findings: { level: Level; id: string; ref: string; count: number; example: string; advisory: boolean }[];
   channelTypes: Record<string, number>;
   signIn: { withIssuer: number; direct: number; device: number; dpop: number; parRequired: number };
+  /** Whether every domain was inspected within the request's limits. */
+  coverage: Coverage & { domainsIncomplete: number };
 }
 
-export async function runSample(fetcher: Fetcher = fetch, domains = SAMPLE_DOMAINS, now = new Date()): Promise<SampleSummary> {
-  const reports = await Promise.all(domains.map((d) => inspect(d, fetcher, now)));
-  return summarize(reports, now);
+export async function runSample(fetcher: Fetcher = fetch, domains = SAMPLE_DOMAINS, now = new Date(), invocation = new Invocation()): Promise<SampleSummary> {
+  // A few domains at a time, all against one shared budget and deadline.
+  const results = await mapLimit(domains, STORE_CONCURRENCY, (d) => inspectWithRouting(d, fetcher, now, { invocation }));
+  const complete = results.filter((r) => !r.cut).map((r) => r.report);
+  const incomplete = results.length - complete.length;
+  return { ...summarize(complete, now, results.length), coverage: { ...invocation.coverage(), domainsIncomplete: incomplete } };
 }
 
-export function summarize(reports: Report[], now = new Date()): SampleSummary {
+/** Tally reports. Reports cut short by a limit are left out of the tally and counted in `coverage`. */
+export function summarize(reports: Report[], now = new Date(), domains = reports.length): Omit<SampleSummary, "coverage"> {
   const tally = <K extends string>(rec: Record<K, number>, key: K) => {
     rec[key] = (rec[key] ?? 0) + 1;
   };
@@ -74,7 +81,7 @@ export function summarize(reports: Report[], now = new Date()): SampleSummary {
   return {
     inspectedAt: now.toISOString(),
     spec: reports[0]?.spec ?? { version: "1.0", url: "" },
-    domains: reports.length,
+    domains,
     verdicts,
     declaredVersions,
     findings: [...findings.values()].sort((a, b) => order[a.level] - order[b.level] || b.count - a.count),
