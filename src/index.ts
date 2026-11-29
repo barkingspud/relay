@@ -1,7 +1,8 @@
 import { inspect, inspectWithRouting } from "./inspect";
-import { cancelBody, Invocation } from "./limits";
+import { cancelBody, Invocation, parseBoundedJson, readBounded } from "./limits";
 import { normalizeHost } from "./net";
 import { PAGE_HTML } from "./page";
+import { hasRecognizableSecret } from "./redact";
 import { runSample, SAMPLE_DOMAINS } from "./sample";
 import { canonicalStores, platformProfile, searchStores } from "./search";
 
@@ -16,10 +17,12 @@ const MAX_STORES = 12;
 const CACHE_SECONDS = 300;
 /**
  * Namespace for the shared response cache. Keys are built from the effective inputs only, under a
- * synthetic origin, so responses cached by earlier versions (keyed by the raw request URL) are never
- * looked up again.
+ * synthetic origin, so responses cached by earlier versions (keyed by the raw request URL, or under
+ * v4 and before, whose bodies predate the current output rules) are never looked up again.
  */
-const CACHE_ORIGIN = "https://response-cache.relay.internal/v4";
+const CACHE_ORIGIN = "https://response-cache.relay.internal/v5";
+/** Largest cached response body Relay reads back; a larger one is treated as a miss. */
+const MAX_CACHED_RESPONSE_BYTES = 4 * 1024 * 1024;
 /** Set on every response Relay stores; a cached response without it is never served. */
 const COMPLETE_HEADER = "x-relay-complete";
 /** Routes that start outbound work. HEAD on them is refused rather than doing that work. */
@@ -62,7 +65,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, newInvo
     // Invalid input does no outbound work, so it isn't cached either.
     if ("error" in norm) return json(await inspect(url.searchParams.get("domain") ?? "", fetch, new Date(), { fallback04, invocation: inv }), 200, { "cache-control": "no-store" });
     const key = cacheKey(url, "inspect", { domain: norm.host, fallback: fallback04 ? "0.4" : "" });
-    return cached(key, inv, ctx, async () => {
+    return cached("inspect", key, inv, ctx, async () => {
       const { report, cut } = await inspectWithRouting(norm.host, fetch, new Date(), { fallback04, invocation: inv });
       const coverage = inv.coverage();
       const complete = coverage.complete && !cut;
@@ -72,7 +75,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, newInvo
 
   if (url.pathname === "/api/sample") {
     const inv = newInvocation();
-    return cached(cacheKey(url, "sample", {}), inv, ctx, async () => {
+    return cached("sample", cacheKey(url, "sample", {}), inv, ctx, async () => {
       const s = await runSample(fetch, SAMPLE_DOMAINS, new Date(), inv);
       return { body: s, complete: s.coverage.complete };
     });
@@ -86,10 +89,13 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, newInvo
     const inv = newInvocation();
     const key = cacheKey(url, "search", { q, stores: stores.join(","), invalid: String(invalid) });
     const discogs = env.DISCOGS_CONSUMER_KEY && env.DISCOGS_CONSUMER_SECRET ? { key: env.DISCOGS_CONSUMER_KEY, secret: env.DISCOGS_CONSUMER_SECRET } : undefined;
-    return cached(key, inv, ctx, async () => {
+    // A query with a recognizable credential in it is answered (with the credential redacted in
+    // the response) but never used as a shared cache key or stored.
+    const share = !hasRecognizableSecret(q);
+    return cached("search", key, inv, ctx, async () => {
       const r = await searchStores(q, stores, { profileUrl: `${url.origin}/ucp/profile.json`, discogs, invocation: inv });
       return { body: { ...r, rejectedStores: invalid }, complete: r.coverage.complete };
-    });
+    }, share);
   }
 
   // Relay's UCP platform profile. UCP asks a platform to name one on every request.
@@ -124,35 +130,87 @@ export function cacheKey(url: URL, route: string, params: Record<string, string>
   return new Request(`${CACHE_ORIGIN}/${encodeURIComponent(url.host.toLowerCase())}/${route}?${p}`, { method: "GET" });
 }
 
+type Route = "inspect" | "search" | "sample";
+
 /**
  * Cache results for a few minutes, so a busy demo doesn't hammer the stores it inspects. The
  * cache read and write count against the request's budget like any other outbound operation, and
  * neither is waited for longer than the request has left. `make` returns the body and whether it
  * is complete; that one result decides the response's Cache-Control and whether it is stored.
- * An incomplete response is `no-store` everywhere, including shared HTTP caches. A cached body's
- * `coverage` describes the run that produced it; `x-relay-cache` says whether this was a hit.
+ * An incomplete response is `no-store` everywhere, including shared HTTP caches.
+ *
+ * Counters: on a miss, the outer write is reserved (or counted as skipped) before the body is
+ * finalized, so `coverage` counts every operation this request made. A hit (`x-relay-cache: hit`)
+ * serves the stored body, whose `coverage` describes the run that produced it.
+ *
+ * A hit is served only after its stored headers, size, and body are checked (see `validHit`), and
+ * it is rebuilt from the parsed body with Relay's own headers: stored headers are never replayed.
+ * With `share` false, the cache isn't read or written and the response is `no-store`.
  */
-async function cached(key: Request, inv: Invocation, ctx: ExecutionContext, make: () => Promise<{ body: unknown; complete: boolean }>): Promise<Response> {
-  const cache = (globalThis as unknown as { caches?: { default: Cache } }).caches?.default;
+async function cached(route: Route, key: Request, inv: Invocation, ctx: ExecutionContext, make: () => Promise<{ body: unknown; complete: boolean }>, share = true): Promise<Response> {
+  const cache = share ? (globalThis as unknown as { caches?: { default: Cache } }).caches?.default : undefined;
   if (cache && inv.cacheOp()) {
     const read = await inv.within(cache.match(key));
     const hit = read.ok ? read.value : undefined;
     if (hit) {
-      // Only responses this version stored as complete are served.
-      if (hit.status === 200 && hit.headers.get(COMPLETE_HEADER) === "1") {
-        const served = new Response(hit.body, hit);
-        served.headers.set("x-relay-cache", "hit");
-        return served;
-      }
-      cancelBody(hit.body);
+      const body = await validHit(route, hit, inv);
+      if (body) return json(body, 200, { "x-relay-cache": "hit" });
     }
   }
   const { body, complete } = await make();
-  const res = json(body, 200, { "x-relay-cache": "miss", ...(complete ? {} : { "cache-control": "no-store" }) });
-  if (cache && complete && inv.cacheOp()) {
+  // Reserve the write (or count it as skipped) before the counters are published.
+  const store = !!cache && complete && inv.cacheOp();
+  const res = json(withFinalCounters(body, inv), 200, { "x-relay-cache": "miss", ...(complete && share ? {} : { "cache-control": "no-store" }) });
+  if (cache && store) {
     const stored = new Response(res.clone().body, res);
     stored.headers.set(COMPLETE_HEADER, "1");
     ctx.waitUntil(inv.within(cache.put(key, stored)));
   }
   return res;
+}
+
+/** The body with `coverage` counters taken after the last operation was reserved or skipped. */
+function withFinalCounters(body: unknown, inv: Invocation): unknown {
+  if (!isRecord(body) || !isRecord(body.coverage)) return body;
+  return { ...body, coverage: { ...body.coverage, requestsUsed: inv.used, cacheOpsSkipped: inv.cacheSkipped } };
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * A cached response's body, when the entry is one this version stored and still holds: status 200,
+ * the completion marker, the headers Relay sets with the values it sets, a body within the size
+ * cap and the deadline, JSON within the depth limit, and the route's shape with complete coverage.
+ * Headers the platform adds (such as `age` or `date`) are tolerated but never replayed. Anything
+ * else is a miss: the stored entry isn't served, and the request does the work if it can.
+ */
+async function validHit(route: Route, hit: Response, inv: Invocation): Promise<unknown> {
+  const h = hit.headers;
+  const headersOk =
+    hit.status === 200 &&
+    h.get(COMPLETE_HEADER) === "1" &&
+    /^application\/json(;|$)/.test(h.get("content-type") ?? "") &&
+    !h.has("set-cookie") &&
+    (!h.has("access-control-allow-origin") || h.get("access-control-allow-origin") === "*") &&
+    (!h.has("x-relay-cache") || h.get("x-relay-cache") === "miss") &&
+    (!h.has("cache-control") || /^public, max-age=\d{1,6}$/.test(h.get("cache-control")!));
+  if (!headersOk) {
+    cancelBody(hit.body);
+    return null;
+  }
+  const read = await readBounded(hit, MAX_CACHED_RESPONSE_BYTES, inv.signal);
+  if (!read.ok || inv.expired()) return null;
+  const parsed = parseBoundedJson(read.text);
+  return parsed.ok && cachedShape(route, parsed.value) ? parsed.value : null;
+}
+
+/** The route's response shape, complete: enough to know it is a whole, finished answer, not a full protocol re-check. */
+function cachedShape(route: Route, b: unknown): boolean {
+  if (!isRecord(b) || !isRecord(b.coverage)) return false;
+  const c = b.coverage;
+  if (c.complete !== true || c.stoppedBy !== null || typeof c.requestsUsed !== "number" || typeof c.requestLimit !== "number") return false;
+  if (route === "inspect") return typeof b.verdict === "string" && ["usable", "not-usable", "not-found", "error"].includes(b.verdict) && typeof b.headline === "string" && Array.isArray(b.steps) && typeof b.inspectedAt === "string";
+  if (route === "search")
+    return isRecord(b.query) && Array.isArray(b.stores) && Array.isArray(b.listings) && isRecord(b.discogs) && b.discogs.complete === true && c.storesIncomplete === 0 && c.enrichmentIncomplete === false && typeof b.rejectedStores === "number";
+  return Array.isArray(b.findings) && isRecord(b.verdicts) && typeof b.domains === "number" && c.domainsIncomplete === 0;
 }

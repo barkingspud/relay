@@ -62,7 +62,7 @@ export async function inspectWithRouting(
   base: Fetcher = fetch,
   now: Date = new Date(),
   opts: InspectOptions = {},
-): Promise<{ report: Report; routing: Routing; cut: boolean }> {
+): Promise<{ report: Report; routing: Routing; cut: boolean; timedOut: boolean }> {
   const inv = opts.invocation ?? new Invocation();
   const fetcher = inv.fetcher(base);
   const routing: Routing = { mcpEndpoint: null, catalogSearch: false };
@@ -89,7 +89,11 @@ export async function inspectWithRouting(
     for (const s of report.steps) for (const c of s.checks) report.counts[c.level]++;
     // Cut short means one of this invocation's own limits stopped a request: typed, not read from messages.
     const cut = report.steps.some((s) => s.exchanges.some((e) => isCut(e.outcome)));
-    return { report: sanitizeReport(report), routing, cut };
+    // A request that hit the upstream's own timeout (the first document, an alternate version, or
+    // the UCP profile): the report stands as a trace, but callers don't treat its verdict as a
+    // finding about the domain or keep it.
+    const timedOut = report.steps.some((s) => s.exchanges.some((e) => e.outcome === "timeout"));
+    return { report: sanitizeReport(report), routing, cut, timedOut };
   };
 
   const norm = normalizeHost(input);

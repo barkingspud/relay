@@ -215,14 +215,23 @@ async function runSample() {
     out.replaceChildren(el("div", { class: "panel verdict error" }, el("h2", { text: "Sample run failed" }), el("p", { text: String(e) })));
   } finally { busy(false); }
 }
+function samplePartial(s) {
+  const c = s.coverage;
+  if (!c || c.complete) return null;
+  const skipped = c.domainsIncomplete || 0;
+  return skipped
+    ? "Partial: " + skipped + " domain" + (skipped === 1 ? " was" : "s were") + " not inspected because this request hit Relay's limits. They are left out of the tally."
+    : "Partial: this request hit Relay's limits before the sample was finished.";
+}
 function renderSample(s) {
   const skipped = (s.coverage && s.coverage.domainsIncomplete) || 0;
+  const partial = samplePartial(s);
   const published = s.domains - skipped - (s.verdicts["not-found"] || 0) - (s.verdicts["error"] || 0);
   const wrap = el("div");
   wrap.append(el("div", { class: "panel verdict not-usable" },
     el("h2", { text: published + " of " + s.domains + " record-store domains publish poppy.json" }),
     el("p", { text: "Usable by a 1.0 personal agent: " + (s.verdicts["usable"] || 0) + ". Declared versions: " + Object.entries(s.declaredVersions).map(([v, n]) => v + " (" + n + ")").join(", ") + "." }),
-    skipped ? el("p", { class: "ref", text: "Partial: " + skipped + " domain" + (skipped === 1 ? " was" : "s were") + " not inspected because this request hit Relay's limits. They are left out of the tally." }) : null,
+    partial ? el("p", { class: "ref", text: partial }) : null,
   ));
   const t = el("table", {}, el("tr", {}, el("th", { text: "Finding" }), el("th", { text: "Docs" }), el("th", { text: "Spec" })));
   for (const f of s.findings) t.append(el("tr", {}, el("td", {}, el("span", { class: "tag " + f.level, text: f.level }), " ", rich(f.example), f.advisory ? el("span", { class: "advisory", text: "advisory" }) : null), el("td", { text: f.count + "/" + published }), el("td", {}, refLink(f.ref))));

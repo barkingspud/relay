@@ -62,9 +62,16 @@ describe("a platform document still on 0.4 (3.4)", () => {
   });
 
   it("redacts token-shaped values in what it shows", async () => {
-    const r = await inspect("www.records.example", fakeNet(PLATFORM_ROUTES));
+    // A merchant ID under a payment handler is public configuration and stays visible; a credential
+    // in the same object is redacted.
+    const ucp = JSON.parse(fixture("platform.ucp.json"));
+    const jwt = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJNQVJLRVJKV1QifQ.c2lnbmF0dXJlTUFSS0VSSldUc2lnbmF0dXJl";
+    ucp.ucp.payment_handlers["com.example.pay"][0].config.merchant_info.auth_jwt = jwt;
+    const r = await inspect("www.records.example", fakeNet({ ...PLATFORM_ROUTES, "https://www.records.example/.well-known/ucp": JSON.stringify(ucp) }));
     const ucpBody = r.steps.find((s) => s.title === "Read the UCP profile")!.exchanges[0]!.body!;
-    expect(ucpBody).not.toContain("10000000000000000001");
+    expect(ucpBody).toContain("10000000000000000001");
+    expect(ucpBody).not.toContain(jwt);
+    expect(ucpBody).not.toContain("eyJzdWIiOiJNQVJLRVJKV1QifQ");
     expect(ucpBody).toContain("[redacted]");
     const asBody = r.steps.find((s) => s.title === "Check the issuer's metadata")!.exchanges[0]!.body!;
     expect(asBody).toContain("oauth/token"); // endpoints stay visible

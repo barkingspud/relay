@@ -36,7 +36,9 @@ export interface SampleSummary {
 export async function runSample(fetcher: Fetcher = fetch, domains = SAMPLE_DOMAINS, now = new Date(), invocation = new Invocation()): Promise<SampleSummary> {
   // A few domains at a time, all against one shared budget and deadline.
   const results = await mapLimit(domains, STORE_CONCURRENCY, (d) => inspectWithRouting(d, fetcher, now, { invocation }));
-  const inspected = results.filter((r) => !r.cut).map((r) => r.report);
+  // A domain whose discovery hit the upstream's own timeout is tallied as an error, not by the
+  // verdict the rest of its documents would give.
+  const inspected = results.filter((r) => !r.cut).map((r) => (r.timedOut ? { ...r.report, verdict: "error" as const } : r.report));
   const incomplete = results.length - inspected.length;
   const coverage = invocation.coverage();
   // A domain left out of the tally always makes the sample incomplete, whatever else happened.

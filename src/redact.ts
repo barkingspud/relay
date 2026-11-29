@@ -6,59 +6,137 @@
 import { depthWithin, MAX_JSON_DEPTH, parseBoundedJson } from "./limits";
 
 // Matched against the end of a key, so `access_token` is hidden but `token_endpoint` is not.
+// A few of these names are also ordinary public fields in a known context (a UCP message's
+// `code`, a payment handler's `merchant_id`, a detached JWS `signature`); `publicInContext`
+// lists those contexts. Everywhere else the name alone hides the value.
 const SENSITIVE_NAME =
   /(token|secret|password|passwd|credential|api[_-]?key|private[_-]?key|jwt|signature|merchant[_-]?id|authorization|cookie|session|^code|device_code|user_code)$/i;
-// Private JWK members: EC/OKP `d`, symmetric `k`, and RSA `p`, `q`, `dp`, `dq`, `qi`, `oth`.
-// Applied to JSON keys only, not URL query names (where `q` is usually a search).
+// JWK members that are private or symmetric key material: EC/OKP `d`, symmetric `k`, and RSA
+// `p`, `q`, `dp`, `dq`, `qi`, `oth`. They are hidden inside key-shaped objects (see `keyShaped`),
+// whatever their value type; elsewhere these short names are ordinary words (`q` is usually a search).
 const JWK_PRIVATE = /^(d|k|p|q|dp|dq|qi|oth)$/i;
+/** Every JWK member name, public or private, used to recognize a key-shaped object even when it is malformed. */
+const JWK_MEMBERS = new Set(["kty", "crv", "x", "y", "n", "e", "d", "k", "p", "q", "dp", "dq", "qi", "oth", "kid", "alg", "use", "key_ops", "x5c", "x5t", "x5u"]);
 const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g;
 const BEARER = /\b(Bearer|DPoP|Basic|Discogs)\s+[A-Za-z0-9._~+/=,-]{12,}=*/g;
 const KEY_VALUE = /\b(key|secret|token|password)=([^\s,&;"']{4,})/gi;
-const LONG_SECRETISH = /\b(?:sk|pk|rk|pat|shp[a-z]{2})_[A-Za-z0-9]{12,}\b/g;
+// Prefixed API keys and tokens: `sk_…`, `sk_live_…`, `shpat_…`, `ghp_…`, `xoxb-…`, and AWS access key ids.
+const LONG_SECRETISH = /\b(?:(?:sk|pk|rk)_(?:live_|test_)?[A-Za-z0-9]{12,}|(?:pat|shp[a-z]{2})_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
 const URL_IN_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`]+/gi;
 
 /** Longest free text Relay passes through from an upstream value. */
 const MAX_TEXT = 1000;
+/**
+ * Embedded JSON (a string that is itself JSON, as in MCP text content): the longest such string
+ * Relay parses, and the most it shows of one, in UTF-16 code units. Longer or rejected embedded
+ * JSON is replaced by a fixed marker, never shown raw.
+ */
+export const MAX_EMBEDDED_CHARS = 16_384;
+export const MAX_EMBEDDED_SHOWN = 2_000;
 
 export const REDACTED = "[redacted]";
+export const EMBEDDED_TOO_LONG = "[omitted: embedded JSON over Relay's size limit]";
+export const EMBEDDED_TOO_DEEP = "[omitted: embedded JSON nested too deeply]";
+export const EMBEDDED_INVALID = "[omitted: embedded text that looks like JSON but isn't]";
 
+/** True for a key whose value is hidden wherever it appears, outside the known public contexts below. */
 export function isSensitiveKey(key: string): boolean {
   return SENSITIVE_NAME.test(key) || JWK_PRIVATE.test(key);
 }
 
-export function redactValue(value: unknown, key?: string): unknown {
-  if (!depthWithin(value, MAX_JSON_DEPTH)) return "[omitted: nested too deeply]";
-  return redactInner(value, key, 0);
+/** Where a value sits: its key, the object holding it, and the object keys from the root down. */
+interface Ctx {
+  key?: string;
+  parent?: Record<string, unknown>;
+  path: readonly string[];
+  keyShaped: boolean;
 }
 
-function redactInner(value: unknown, key: string | undefined, depth: number): unknown {
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const PUBLIC_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/**
+ * An object that looks like a JWK, even a malformed one: it has `kty` or `crv`, an RSA `n` and `e`,
+ * at least two JWK member names, or it sits under a key naming keys (`keys`, `jwk`, `signing_keys`).
+ */
+function keyShaped(o: Record<string, unknown>, key: string | undefined): boolean {
+  if ("kty" in o || "crv" in o || ("n" in o && "e" in o)) return true;
+  if (key && /(^|[_-])(jwks?|keys?)$/i.test(key)) return true;
+  let members = 0;
+  for (const k of Object.keys(o)) if (JWK_MEMBERS.has(k) && ++members >= 2) return true;
+  return false;
+}
+
+/**
+ * The known public contexts for names the generic matcher would hide. Each one also checks the
+ * value: a plain short token (or a safe integer) that isn't credential-shaped. Anything else under
+ * these names stays hidden.
+ */
+function publicInContext(key: string, value: unknown, ctx: Ctx): boolean {
+  const k = key.toLowerCase();
+  const parentKey = ctx.path[ctx.path.length - 2];
+  const plain = (v: unknown, re: RegExp) => (typeof v === "number" && Number.isSafeInteger(v)) || (typeof v === "string" && re.test(v) && !looksSecret(v) && redactString(v) === v);
+  // A UCP message's or an error object's outcome code (such as `out_of_stock` or -32602).
+  if (k === "code") return (parentKey === "messages" || parentKey === "error" || parentKey === "errors") && plain(value, PUBLIC_CODE);
+  // A payment handler's public merchant identifier in a UCP profile.
+  if (k === "merchant_id" || k === "merchantid" || k === "merchant-id") return ctx.path.includes("payment_handlers") && plain(value, PLAIN_TOKEN);
+  // A detached JWS signature (JSON serialization with a protected header and no payload): public
+  // verification data over a document that is published elsewhere. A signed object with its payload stays hidden.
+  if (k === "signature") return !!ctx.parent && "protected" in ctx.parent && !("payload" in ctx.parent) && typeof value === "string" && /^[A-Za-z0-9_-]{16,2048}$/.test(value);
+  return false;
+}
+
+function hiddenHere(key: string | undefined, value: unknown, ctx: Ctx): boolean {
+  if (!key || value === null || value === undefined || value === "") return false;
+  if (JWK_PRIVATE.test(key)) return ctx.keyShaped;
+  return SENSITIVE_NAME.test(key) && !publicInContext(key, value, ctx);
+}
+
+export function redactValue(value: unknown, key?: string): unknown {
+  if (!depthWithin(value, MAX_JSON_DEPTH)) return "[omitted: nested too deeply]";
+  return redactInner(value, { key, path: key ? [key] : [], keyShaped: false }, 0);
+}
+
+function redactInner(value: unknown, ctx: Ctx, depth: number): unknown {
+  // Any value type under a sensitive name is hidden: strings, numbers, booleans, objects, lists.
+  if (hiddenHere(ctx.key, value, ctx)) return REDACTED;
   if (typeof value === "string") {
-    if (key && isSensitiveKey(key) && value.length > 0) return REDACTED;
+    // A UCP service binding's `endpoint` is the routing URL Relay may call, so the trace shows it
+    // exactly as the structured endpoint fields do: in full only when it is safe to share.
+    if (ctx.key === "endpoint" && ctx.path.includes("services") && /^https?:\/\//i.test(value)) return publicUrl(value);
     return redactEmbedded(value, depth);
   }
-  if (key && isSensitiveKey(key) && value && typeof value === "object") return REDACTED;
-  // Array items inherit the array's key, so `{"secret": ["a", "b"]}` hides both.
-  if (Array.isArray(value)) return value.map((v) => redactInner(v, key, depth + 1));
-  if (value && typeof value === "object") {
+  // Array items inherit the array's key and context, so `{"secret": ["a", "b"]}` hides both.
+  if (Array.isArray(value)) return value.map((v) => redactInner(v, ctx, depth + 1));
+  if (isRecord(value)) {
+    const shaped = keyShaped(value, ctx.key);
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = redactInner(v, k, depth + 1);
+    for (const [k, v] of Object.entries(value)) out[k] = redactInner(v, { key: k, parent: value, path: [...ctx.path, k], keyShaped: shaped }, depth + 1);
     return out;
   }
   return value;
 }
 
-/** A string that is itself JSON (as in MCP text content) is redacted structurally. */
+/**
+ * A string that is itself JSON (as in MCP text content) is redacted structurally. Its size and its
+ * nesting (counting the levels above it) are checked before it is parsed, and it is shown compact
+ * and capped. Anything that starts like JSON but is too long, too deep, or not JSON gets a fixed
+ * marker: it is never shown raw.
+ */
 function redactEmbedded(s: string, depth: number): string {
-  const t = s.trim();
-  if (depth < MAX_JSON_DEPTH && (t.startsWith("{") || t.startsWith("["))) {
-    try {
-      const inner: unknown = JSON.parse(t);
-      if (inner && typeof inner === "object" && depthWithin(inner, MAX_JSON_DEPTH - depth)) return JSON.stringify(redactInner(inner, undefined, depth + 1));
-    } catch {
-      /* not JSON: fall through */
-    }
-  }
-  return redactString(s);
+  const t = s.trimStart();
+  if (!t.startsWith("{") && !t.startsWith("[")) return redactString(s);
+  if (s.length > MAX_EMBEDDED_CHARS) return EMBEDDED_TOO_LONG;
+  const remaining = MAX_JSON_DEPTH - depth - 1;
+  if (remaining < 1) return EMBEDDED_TOO_DEEP;
+  const parsed = parseBoundedJson(s, remaining);
+  if (!parsed.ok) return parsed.reason === "too-deep" ? EMBEDDED_TOO_DEEP : EMBEDDED_INVALID;
+  return boundedJson(redactInner(parsed.value, { path: [], keyShaped: false }, depth + 1), MAX_EMBEDDED_SHOWN, true);
+}
+
+/** True when text carries a credential Relay recognizes (a JWT, a bearer value, a key=value secret, a prefixed API key). */
+export function hasRecognizableSecret(s: string): boolean {
+  return [JWT, BEARER, KEY_VALUE, LONG_SECRETISH].some((re) => new RegExp(re.source, re.flags.replace("g", "")).test(s));
 }
 
 export function redactString(s: string): string {
@@ -116,9 +194,13 @@ export function wellFormed(s: string): string {
 
 /**
  * Pretty JSON of a value already checked for depth, built up to `max` code units and then
- * stopped, with a marker. Strings are cut before they are quoted.
+ * stopped, with a marker. Strings are cut before they are quoted. `compact` leaves out the
+ * indentation and line breaks (used for embedded JSON, so formatting can't multiply its size).
  */
-export function boundedJson(value: unknown, max: number): string {
+export function boundedJson(value: unknown, max: number, compact = false): string {
+  const nl = compact ? "" : "\n";
+  const step = compact ? "" : "  ";
+  const colon = compact ? ":" : ": ";
   let out = "";
   let over = false;
   const push = (t: string) => {
@@ -138,20 +220,20 @@ export function boundedJson(value: unknown, max: number): string {
     if (Array.isArray(v) || (v && typeof v === "object")) {
       const entries: [string | null, unknown][] = Array.isArray(v) ? v.map((x) => [null, x]) : Object.entries(v);
       if (!entries.length) return push(Array.isArray(v) ? "[]" : "{}");
-      const inner = `${indent}  `;
-      push(Array.isArray(v) ? "[\n" : "{\n");
+      const inner = `${indent}${step}`;
+      push((Array.isArray(v) ? "[" : "{") + nl);
       entries.forEach(([k, x], i) => {
         if (over) return;
-        push(inner + (k === null ? "" : `${JSON.stringify(wellFormed(sliceUnits(k, 200)))}: `));
+        push(inner + (k === null ? "" : `${JSON.stringify(wellFormed(sliceUnits(k, 200)))}${colon}`));
         walk(x, inner, depth + 1);
-        push(i < entries.length - 1 ? ",\n" : "\n");
+        push((i < entries.length - 1 ? "," : "") + nl);
       });
       return push(indent + (Array.isArray(v) ? "]" : "}"));
     }
     push("null");
   };
   walk(value, "", 0);
-  return over ? `${out}\n… (the rest is not shown)` : out;
+  return over ? `${out}${compact ? " " : "\n"}… (the rest is not shown)` : out;
 }
 
 // ---------- Typed diagnostic values ----------
@@ -187,16 +269,25 @@ export function describeUrl(v: unknown): string {
   return describeValue(v);
 }
 
-/** Response header values Relay keeps, reduced to the forms it expects. */
+const CACHE_DIRECTIVE = /^(public|private|no-cache|no-store|no-transform|must-revalidate|proxy-revalidate|must-understand|immutable|(max-age|s-maxage|stale-while-revalidate|stale-if-error)=\d{1,10})$/i;
+const HTTP_DATE = /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+/**
+ * Response header values Relay keeps, reduced to the forms it expects: each kept header has its
+ * own grammar (media type, known cache directives, a number, an origin, a date), and a value with a
+ * recognizable credential in it is never shown. Headers Relay doesn't expect aren't kept at all.
+ */
 export function headerView(name: string, value: string): string {
   const v = value.trim();
   const ok =
     name === "content-length" ? /^\d{1,15}$/.test(v)
     : name === "content-type" ? /^[\w.+-]+\/[\w.+-]+(\s*;\s*[\w.+-]+=("?)[\w.+-]+\2)*$/.test(v) && v.length <= 200
-    : name === "cache-control" ? /^[\w=, -]{1,200}$/.test(v)
+    : name === "cache-control" ? v.length <= 200 && v.split(",").every((d) => CACHE_DIRECTIVE.test(d.trim()))
     : name === "access-control-allow-origin" ? v === "*" || /^https:\/\/[a-z0-9.-]+$/i.test(v)
-    : /^[\w.=, -]{1,60}$/.test(v);
-  return ok ? v : "[not shown: unexpected value]";
+    : name === "retry-after" ? /^\d{1,10}$/.test(v) || HTTP_DATE.test(v)
+    : name.startsWith("x-discogs-ratelimit") ? /^\d{1,10}$/.test(v)
+    : false;
+  return ok && !hasRecognizableSecret(v) ? v : "[not shown: unexpected value]";
 }
 
 // ---------- Shareable routing URLs ----------
@@ -215,6 +306,9 @@ export function isShareableUrl(raw: string): boolean {
   } catch {
     return false;
   }
+  // The stored and shown text must be the canonical form the URL parser produces: anything the
+  // parser would remove or rewrite (dot segments, tabs, case, encodings) makes it unshareable.
+  if (u.href !== raw && u.href !== `${raw}/`) return false;
   if (u.username || u.password || u.search || u.hash || /[?#@]/.test(raw.replace(/^https:\/\/[^/]*/, ""))) return false;
   const segments = u.pathname.split("/").filter(Boolean);
   return u.pathname.length <= 256 && segments.length <= 8 && segments.every((seg) => PLAIN_SEGMENT.test(seg) && !looksSecret(seg));

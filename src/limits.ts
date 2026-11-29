@@ -160,7 +160,9 @@ export class Invocation {
       timer = setTimeout(() => resolve({ ok: false, timedOut: true }), ms);
     });
     try {
-      return await Promise.race([settled, late]);
+      const result = await Promise.race([settled, late]);
+      // Timers can fire late, so a value that won the race after the deadline is still too late.
+      return result.ok && this.expired() ? { ok: false, timedOut: true } : result;
     } finally {
       clearTimeout(timer);
     }
@@ -191,8 +193,12 @@ export class Invocation {
     };
   }
 
+  /**
+   * The counters so far. Completion is decided by planned work only: `stoppedBy` is set when a
+   * limit refused or cut short planned work, never merely because time ran out afterwards or an
+   * optional cache operation was skipped.
+   */
   coverage(): Coverage {
-    if (this.stoppedBy === null && this.expired()) this.stoppedBy = "deadline";
     return {
       complete: this.stoppedBy === null,
       stoppedBy: this.stoppedBy,

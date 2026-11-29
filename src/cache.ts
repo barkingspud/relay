@@ -2,6 +2,8 @@
 // Each read or write is one Cache API call, and those count toward the Workers limit on
 // outbound requests per invocation, so callers keep one entry per job rather than one per item.
 
+import { cancelBody, parseBoundedJson, readBounded } from "./limits";
+
 const ORIGIN = "https://cache.relay.internal";
 
 function store(): Cache | null {
@@ -16,12 +18,36 @@ export function hasCache(): boolean {
   return store() !== null;
 }
 
-export async function getJson<T>(key: string): Promise<T | null> {
+export interface ReadOptions {
+  /** Checked when the match settles: false (the request has no time left) means the entry isn't decoded. */
+  live?: () => boolean;
+  /** The invocation deadline, which also stops the body read. */
+  deadline?: AbortSignal;
+  /** Largest entry read back; a larger one is treated as a miss. */
+  maxBytes?: number;
+}
+
+/** Largest entry read back when the caller sets no limit. */
+const DEFAULT_MAX_BYTES = 256 * 1024;
+
+/**
+ * Read one entry. The body is read with a byte cap and the deadline, and parsed with the depth
+ * limit; a match that settles after the request ran out of time is cancelled, not decoded.
+ */
+export async function getJson<T>(key: string, opts: ReadOptions = {}): Promise<T | null> {
   const cache = store();
   if (!cache) return null;
   try {
     const hit = await cache.match(req(key));
-    return hit ? ((await hit.json()) as T) : null;
+    if (!hit) return null;
+    if (opts.live && !opts.live()) {
+      cancelBody(hit.body);
+      return null;
+    }
+    const body = await readBounded(hit, opts.maxBytes ?? DEFAULT_MAX_BYTES, opts.deadline);
+    if (!body.ok) return null;
+    const parsed = parseBoundedJson(body.text);
+    return parsed.ok ? (parsed.value as T) : null;
   } catch {
     return null;
   }

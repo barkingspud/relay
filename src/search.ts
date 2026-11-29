@@ -7,7 +7,7 @@ import { getJson, putJson } from "./cache";
 import { inspectWithRouting, type Routing } from "./inspect";
 import { cancelBody, type Coverage, Invocation, isCut, mapLimit, outcomeOf, parseBoundedJson, readBounded, STORE_CONCURRENCY } from "./limits";
 import { checkDestination, fetchErrorText, normalizeHost, USER_AGENT } from "./net";
-import { boundedJson, displayUrl, isShareableUrl, MAX_SHOWN_BODY, publicUrl, redactValue, sanitizeText, sliceUnits, wellFormed } from "./redact";
+import { boundedJson, displayUrl, hasRecognizableSecret, headerView, isSensitiveKey, isShareableUrl, looksSecret, MAX_SHOWN_BODY, nameOf, publicUrl, sanitizeText, sliceUnits, wellFormed } from "./redact";
 import type { Fetcher, HttpExchange, Report } from "./types";
 
 type Json = Record<string, unknown>;
@@ -221,8 +221,13 @@ interface DiscoveryRecord {
   catalogSearch: boolean;
 }
 
-/** v4: records carry `catalogSearch` and only shareable endpoints. v3 and earlier records are never read. */
-const DISCOVERY_NAMESPACE = "discovery:v4";
+/**
+ * v5: records are rebuilt field by field on read, and an endpoint is kept only in its canonical
+ * form. v4 (which could hold a non-canonical endpoint) and earlier records are never read.
+ */
+const DISCOVERY_NAMESPACE = "discovery:v5";
+/** Largest cached JSON entry (discovery records, Discogs answers) Relay reads back. */
+const MAX_CACHED_JSON_BYTES = 256 * 1024;
 
 /** Stores a search was asked for: normalized, de-duplicated, capped. Invalid entries are counted, never echoed. */
 export function canonicalStores(raw: string[], max: number): { stores: string[]; invalid: number } {
@@ -251,22 +256,27 @@ export async function searchStores(
   // Discovery documents change rarely: one cache entry holds the store set's routing records for an hour.
   // Cache reads and writes are waited for no longer than the request has left.
   const discoveryKey = `${DISCOVERY_NAMESPACE}:${stores.join(",")}`;
-  const read = inv.cacheOp() ? await inv.within(getJson<Record<string, unknown>>(discoveryKey)) : null;
+  const read = inv.cacheOp() ? await inv.within(getJson<Record<string, unknown>>(discoveryKey, cacheRead(inv))) : null;
   const known: Record<string, DiscoveryRecord> = {};
-  if (read?.ok && isObj(read.value)) for (const [k, v] of Object.entries(read.value)) if (isDiscoveryRecord(v) && v.host === k) known[k] = v;
+  if (read?.ok && isObj(read.value))
+    for (const [k, v] of Object.entries(read.value)) {
+      const record = stores.includes(k) ? readRecord(k, v) : null;
+      if (record) known[k] = record;
+    }
   let fresh = false;
-  const discover = async (domain: string): Promise<{ record: DiscoveryRecord; cached: boolean; cut: boolean }> => {
+  const discover = async (domain: string): Promise<Discovered> => {
     const hit = known[domain];
-    if (hit) return { record: hit, cached: true, cut: false };
-    const { report, routing, cut } = await inspectWithRouting(domain, base, now, { fallback04: true, signedOutOnly: true, invocation: inv });
+    if (hit) return { record: hit, cached: true, cut: false, timedOut: false };
+    const { report, routing, cut, timedOut } = await inspectWithRouting(domain, base, now, { fallback04: true, signedOutOnly: true, invocation: inv });
     const record = toRecord(report, routing);
     // Only complete answers with shareable routing are kept: an error, a discovery cut short by a
-    // limit, or an endpoint that may carry something sensitive is rediscovered next time.
-    if (report.verdict !== "error" && !cut && (record.mcpEndpoint === null || isShareableUrl(record.mcpEndpoint))) {
+    // limit or by a store's own timeout, or an endpoint that may carry something sensitive is
+    // rediscovered next time.
+    if (report.verdict !== "error" && !cut && !timedOut && (record.mcpEndpoint === null || isShareableUrl(record.mcpEndpoint))) {
       known[domain] = record;
       fresh = true;
     }
-    return { record, cached: false, cut };
+    return { record, cached: false, cut, timedOut };
   };
   const perStore = await mapLimit(stores, STORE_CONCURRENCY, (d) => searchOne(d, query, fetcher, opts.profileUrl, discover, inv));
   if (fresh && inv.cacheOp()) await inv.within(putJson(discoveryKey, known, 3600));
@@ -284,7 +294,8 @@ export async function searchStores(
   const storesIncomplete = storeResults.filter((st) => st.status === "incomplete").length;
   const coverage = inv.coverage();
   return {
-    query,
+    // The query as the response shows it: what was typed, with any recognizable credential redacted.
+    query: { ...query, raw: sanitizeText(query.raw, 200), text: sanitizeText(query.text, 200) },
     searchedAt: now.toISOString(),
     profile: opts.profileUrl,
     stores: storeResults,
@@ -313,11 +324,40 @@ function toRecord(report: Report, routing: Routing): DiscoveryRecord {
   };
 }
 
-/** A cached record of the current shape, with nothing a fresh one couldn't hold. */
-function isDiscoveryRecord(v: unknown): v is DiscoveryRecord {
-  if (!isObj(v) || !isStr(v.host) || typeof v.catalogSearch !== "boolean" || !isObj(v.discovery) || !isStr(v.discovery.verdict) || !isStr(v.discovery.headline)) return false;
-  if (!(v.storeName === null || isStr(v.storeName))) return false;
-  return v.mcpEndpoint === null || (isStr(v.mcpEndpoint) && isShareableUrl(v.mcpEndpoint));
+interface Discovered {
+  record: DiscoveryRecord;
+  cached: boolean;
+  cut: boolean;
+  /** A discovery request hit the store's own timeout: an upstream failure, not a finding about the store. */
+  timedOut: boolean;
+}
+
+/** Options for reading a cached JSON entry: bounded in size and time, and never decoded once the request has no time left. */
+function cacheRead(inv: Invocation) {
+  return { live: () => !inv.expired(), deadline: inv.signal, maxBytes: MAX_CACHED_JSON_BYTES };
+}
+
+const VERDICTS: readonly Report["verdict"][] = ["usable", "not-usable", "not-found", "error"];
+const isVerdict = (v: unknown): v is Report["verdict"] => VERDICTS.some((x) => x === v);
+/** Text a fresh record could hold: a string within its cap, with no recognizable credential in it. */
+const safeText = (v: unknown, max: number): v is string => isStr(v) && v.length <= max && !hasRecognizableSecret(v);
+const safeTextOrNull = (v: unknown, max: number): v is string | null => v === null || safeText(v, max);
+
+/**
+ * A cached record rebuilt from the fields a fresh one has, each checked for its type and form.
+ * Anything else in the entry is dropped; an entry with a missing or malformed field is not used.
+ * The endpoint must be canonical and shareable, and it is checked by the destination policy again on use.
+ */
+function readRecord(host: string, v: unknown): DiscoveryRecord | null {
+  if (!isObj(v) || v.host !== host || !isObj(v.discovery)) return null;
+  const { verdict, headline, declaredVersion, chosenVersion, fallback, signedOutOnly } = v.discovery;
+  const { storeName, mcpEndpoint, catalogSearch } = v;
+  if (!isVerdict(verdict) || !safeText(headline, 1001) || !safeTextOrNull(declaredVersion, 41)) return null;
+  if (!(chosenVersion === null || (isStr(chosenVersion) && /^\d{1,3}\.\d{1,3}$/.test(chosenVersion)))) return null;
+  if (typeof fallback !== "boolean" || typeof signedOutOnly !== "boolean" || typeof catalogSearch !== "boolean") return null;
+  if (!safeTextOrNull(storeName, 201)) return null;
+  if (!(mcpEndpoint === null || (isStr(mcpEndpoint) && isShareableUrl(mcpEndpoint)))) return null;
+  return { host, storeName, discovery: { verdict, headline, declaredVersion, chosenVersion, fallback, signedOutOnly }, mcpEndpoint, catalogSearch };
 }
 
 async function searchOne(
@@ -325,10 +365,10 @@ async function searchOne(
   query: ParsedQuery,
   fetcher: Fetcher,
   profileUrl: string,
-  discover: (domain: string) => Promise<{ record: DiscoveryRecord; cached: boolean; cut: boolean }>,
+  discover: (domain: string) => Promise<Discovered>,
   inv: Invocation,
 ): Promise<{ store: StoreResult; listings: Listing[] }> {
-  const { record, cached, cut } = await discover(domain);
+  const { record, cached, cut, timedOut } = await discover(domain);
   // Revalidated on every use, cached or not: the endpoint must still pass the destination policy.
   const endpoint = record.mcpEndpoint && checkDestination(record.mcpEndpoint).ok ? record.mcpEndpoint : null;
   const store: StoreResult = {
@@ -345,6 +385,13 @@ async function searchOne(
   if (cut) {
     store.status = "incomplete";
     store.note = limitNote(inv);
+    return { store, listings: [] };
+  }
+  if (timedOut) {
+    // One of the store's discovery documents didn't answer in time: the store failed, so what
+    // discovery concluded from the rest isn't a finding about it (and isn't cached).
+    store.status = "error";
+    store.note = "One of the store's discovery documents didn't answer in time, so Relay didn't search it.";
     return { store, listings: [] };
   }
   if (record.discovery.verdict === "error") {
@@ -433,7 +480,7 @@ async function postJsonRpc(
     });
     exchange.status = res.status;
     const ct = res.headers.get("content-type") ?? "";
-    if (ct) exchange.headers["content-type"] = sanitizeText(ct, 200);
+    if (ct) exchange.headers["content-type"] = headerView("content-type", ct);
     if (res.status >= 300 && res.status < 400) {
       cancelBody(res.body);
       exchange.ms = Date.now() - started;
@@ -448,8 +495,10 @@ async function postJsonRpc(
       return { exchange, json: null };
     }
     const json = parseRpcBody(read.text, ct);
-    // Built from the depth-checked value: redacted structurally, then formatted up to a fixed size.
-    exchange.body = json ? boundedJson(redactValue(traceView(json)), MAX_SHOWN_BODY) : "[not shown: the body isn't JSON-RPC]";
+    // Built from the depth-checked value by `traceView`, which checks every upstream value it keeps
+    // before Relay's own summaries are added, then formatted up to a fixed size. It isn't passed
+    // through `redactValue` afterwards: that would treat Relay's summaries as upstream text.
+    exchange.body = json ? boundedJson(traceView(json), MAX_SHOWN_BODY) : "[not shown: the body isn't JSON-RPC]";
     return { exchange, json: json ?? { httpStatus: res.status } };
   } catch (err) {
     exchange.ms = Date.now() - started;
@@ -460,23 +509,33 @@ async function postJsonRpc(
 }
 
 /**
- * A response as the trace shows it. Error text written by the store (JSON-RPC error messages and
- * data, tool error content, UCP message content) is free-form and can't be reliably redacted, so
- * it is omitted; codes and the shape stay visible. Text content gets the same policy whether or
- * not `isError` is set: JSON text is shown as its parsed structure with messages omitted (so it is
- * redacted like any object), and anything else is summarized, never echoed.
+ * A response as the trace shows it: only known JSON-RPC, MCP and UCP fields, each in its approved
+ * form. Error text written by the store (JSON-RPC error messages and data, tool error content, UCP
+ * message content) is free-form and can't be reliably redacted, so it is omitted, as is any field
+ * Relay doesn't know (only its name is listed). Codes, `isError`, the UCP status and the shape stay
+ * visible. A tool error's content is summarized without being parsed. Other text content that is
+ * JSON is shown through the same UCP projection whether or not `isError` is set; anything else is
+ * summarized, never echoed. Every upstream value kept is checked here (`publicToken`, numbers, or
+ * names through `nameOf`); every other string in the result is written by Relay.
  */
 export function traceView(json: unknown): unknown {
-  if (!isObj(json)) return json;
-  const out: Json = { ...json };
-  if (isObj(json.error)) out.error = { code: typeof json.error.code === "number" ? json.error.code : null, message: OMITTED };
-  if (isObj(json.result)) {
-    const result: Json = { ...json.result };
-    if (Array.isArray(result.content)) result.content = result.content.slice(0, 20).map(contentView);
-    if (isObj(result.structuredContent)) result.structuredContent = omitUcpMessages(result.structuredContent);
-    out.result = result;
-  }
-  return out;
+  if (!isObj(json)) return Array.isArray(json) ? "[a JSON list, not a JSON-RPC response]" : OMITTED;
+  const out: Json = {};
+  if (json.jsonrpc === "2.0") out.jsonrpc = "2.0";
+  if (typeof json.id === "number" || publicToken(json.id)) out.id = json.id;
+  if ("error" in json) out.error = errorView(json.error);
+  if (isObj(json.result)) out.result = resultView(json.result);
+  return withOmitted(out, json, ["jsonrpc", "id", "error", "result"]);
+}
+
+function resultView(r: Json): Json {
+  const out: Json = {};
+  const toolError = r.isError === true;
+  if (typeof r.isError === "boolean") out.isError = r.isError;
+  if (Array.isArray(r.content))
+    out.content = toolError ? `[${r.content.length} content item${r.content.length === 1 ? "" : "s"} from a tool error, not shown]` : r.content.slice(0, 20).map(contentView);
+  if ("structuredContent" in r) out.structuredContent = isObj(r.structuredContent) ? ucpView(r.structuredContent) : OMITTED;
+  return withOmitted(out, r, ["isError", "content", "structuredContent"]);
 }
 
 function contentView(c: unknown): unknown {
@@ -484,26 +543,49 @@ function contentView(c: unknown): unknown {
   const type = c.type === "text" || c.type === "resource" || c.type === "image" ? c.type : "other";
   if (!isStr(c.text)) return { type };
   const parsed = parseBoundedJson(c.text);
-  if (parsed.ok && isObj(parsed.value)) return { type, text: "[JSON, shown parsed below]", parsed: omitUcpMessages(withoutErrorText(parsed.value)) };
+  if (parsed.ok && isObj(parsed.value)) return { type, text: "[JSON, shown parsed below]", parsed: ucpView(parsed.value) };
   return { type, text: `[omitted: ${c.text.length} characters of text from the store]` };
 }
 
-/** An embedded JSON-RPC-style `error` keeps its code only. */
-function withoutErrorText(data: Json): Json {
-  return isObj(data.error) ? { ...data, error: { code: typeof data.error.code === "number" || isStr(data.error.code) ? data.error.code : null, message: OMITTED } } : data;
+/** An error object keeps its code only, when it is a number or a short code. */
+function errorView(e: unknown): unknown {
+  if (!isObj(e)) return OMITTED;
+  const code = typeof e.code === "number" && Number.isSafeInteger(e.code) ? e.code : publicToken(e.code) ? e.code : null;
+  return { code, message: OMITTED };
 }
 
+const PUBLIC_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
+/** An upstream code, version, status or id the trace may show: a short plain token that isn't credential-shaped. */
+const publicToken = (v: unknown, re: RegExp = PUBLIC_CODE): v is string => isStr(v) && re.test(v) && !looksSecret(v) && !hasRecognizableSecret(v);
 const OMITTED = "[omitted: text from the store]";
 
 /**
- * Catalog content as the trace shows it: UCP message content omitted, and products summarized,
- * because their values (titles, ids, barcodes) reach the page only through validated listings.
+ * Catalog or UCP content as the trace shows it: the UCP version and status, message codes and
+ * types with their content omitted, an error's code, pagination numbers, and products summarized
+ * (their values reach the page only through validated listings). Other fields are named, not shown.
  */
-function omitUcpMessages(data: Json): Json {
-  const out: Json = { ...data };
+function ucpView(data: Json): Json {
+  const out: Json = {};
+  if (isObj(data.ucp)) {
+    const ucp: Json = {};
+    for (const k of ["version", "status"]) {
+      const v = data.ucp[k];
+      if (publicToken(v)) ucp[k] = v;
+    }
+    out.ucp = ucp;
+  }
   if (Array.isArray(data.messages))
-    out.messages = data.messages.slice(0, 20).map((m) => (isObj(m) ? { ...(isStr(m.code) && /^[A-Za-z0-9_.-]{1,64}$/.test(m.code) ? { code: m.code } : {}), ...(isStr(m.type) && /^[a-z_]{1,32}$/.test(m.type) ? { type: m.type } : {}), content: OMITTED } : OMITTED));
+    out.messages = data.messages.slice(0, 20).map((m) => (isObj(m) ? { ...(publicToken(m.code) ? { code: m.code } : {}), ...(publicToken(m.type, /^[a-z_]{1,32}$/) ? { type: m.type } : {}), content: OMITTED } : OMITTED));
+  if ("error" in data) out.error = errorView(data.error);
   if (Array.isArray(data.products)) out.products = `[${data.products.length} product${data.products.length === 1 ? "" : "s"}, shown as listings]`;
+  if (isObj(data.pagination)) out.pagination = Object.fromEntries(Object.entries(data.pagination).filter(([k, v]) => publicToken(k) && !isSensitiveKey(k) && (typeof v === "number" || typeof v === "boolean")).slice(0, 10));
+  return withOmitted(out, data, ["ucp", "messages", "error", "products", "pagination"]);
+}
+
+/** Adds the names (never the values) of fields the projection left out. */
+function withOmitted(out: Json, from: Json, known: string[]): Json {
+  const other = Object.keys(from).filter((k) => !known.includes(k));
+  if (other.length) out.omitted = `[${other.length} other field${other.length === 1 ? "" : "s"} not shown: ${other.slice(0, 10).map(nameOf).join(", ")}${other.length > 10 ? ", …" : ""}]`;
   return out;
 }
 
@@ -648,7 +730,7 @@ export function toListings(data: Json, store: string, storeName: string, query: 
         available: isObj(v.availability) && typeof v.availability.available === "boolean" ? v.availability.available : null,
         url: safeLink(isStr(v.url) ? v.url : isStr(p.url) ? p.url : null),
         image: safeLink(image ?? null),
-        sku: isStr(v.sku) && /^[A-Za-z0-9._/ -]{1,64}$/.test(v.sku) ? v.sku : null,
+        sku: isStr(v.sku) && /^[A-Za-z0-9._/ -]{1,64}$/.test(v.sku) && !hasRecognizableSecret(v.sku) ? v.sku : null,
         barcodes,
         grade,
         matched,
@@ -683,14 +765,17 @@ export function gtin(v: unknown): string | null {
   return /^(\d{8}|\d{12,14})$/.test(digits) ? digits : null;
 }
 
-/** A product or variant id in the plain forms catalogs use (such as gid://shop/Product/1); anything else is left out. */
+/**
+ * A product or variant id in the plain forms catalogs use (such as gid://shop/Product/1). An id in
+ * another form, or one that carries a recognizable credential, is left out, never cut down or rewritten.
+ */
 function identifier(v: unknown): string | null {
-  return isStr(v) && /^[A-Za-z0-9:/._~-]{1,200}$/.test(v) ? v : null;
+  return isStr(v) && /^[A-Za-z0-9:/._~-]{1,200}$/.test(v) && !hasRecognizableSecret(v) ? v : null;
 }
 
-/** A product or image link as Relay passes it to the page: HTTPS only, cleaned like any shown URL. */
+/** A product or image link as Relay passes it to the page: HTTPS only, cleaned like any shown URL, and left out when it carries a recognizable credential. */
 function safeLink(u: string | null): string | null {
-  if (!u) return null;
+  if (!u || hasRecognizableSecret(u)) return null;
   try {
     if (new URL(u).protocol !== "https:") return null;
   } catch {
@@ -702,8 +787,8 @@ function safeLink(u: string | null): string | null {
 // ---------- Discogs ----------
 
 const DISCOGS_LOOKUPS = 6;
-/** v3: entries written before validated identifiers and Unicode-safe titles are never read again. */
-const DISCOGS_CACHE_KEY = "discogs:answers:v3";
+/** v4: entries are rebuilt field by field on read, and keys are checked. v3 and earlier entries are never read again. */
+const DISCOGS_CACHE_KEY = "discogs:answers:v4";
 const DISCOGS_GAP_MS = 300;
 /** The only origin that ever receives Relay's Discogs credentials. */
 export const DISCOGS_API_ORIGIN = "https://api.discogs.com";
@@ -754,10 +839,14 @@ async function matchDiscogs(
   if (!auth?.key || !auth.secret) return { enabled: false, complete: true, note: "Discogs matching is off (no Discogs app key set), so each result links to a Discogs search instead.", exchanges };
 
   // Discogs answers (misses too) are kept for a day in one cache entry, so repeat searches cost Discogs nothing.
-  const cachedRead = inv.cacheOp() ? await inv.within(getJson<Record<string, unknown>>(DISCOGS_CACHE_KEY)) : null;
+  const cachedRead = inv.cacheOp() ? await inv.within(getJson<Record<string, unknown>>(DISCOGS_CACHE_KEY, cacheRead(inv))) : null;
   const answers: Record<string, DiscogsMatch | null> = {};
   if (cachedRead?.ok && isObj(cachedRead.value))
-    for (const [k, v] of Object.entries(cachedRead.value)) if (k.startsWith(`${DISCOGS_API_ORIGIN}/database/search?`) && (v === null || isDiscogsMatch(v))) answers[k] = v;
+    for (const [k, v] of Object.entries(cachedRead.value).slice(0, 2000)) {
+      if (!isDiscogsKey(k)) continue;
+      const answer = readAnswer(v);
+      if (answer !== undefined) answers[k] = answer;
+    }
   let fresh = false;
   const state = { limited: false, calls: 0, budgetHit: false, redirected: false };
   const seen = new Map<string, DiscogsMatch | null>();
@@ -779,8 +868,19 @@ async function matchDiscogs(
       inv.curtail(refused);
       return null;
     }
-    if (state.calls++ > 0) await new Promise((r) => setTimeout(r, Math.min(DISCOGS_GAP_MS, inv.remainingMs())));
+    if (state.calls++ > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(DISCOGS_GAP_MS, inv.remainingMs())));
+      // The deadline passed during the pause between lookups: this lookup is planned work skipped.
+      if (inv.expired()) {
+        state.budgetHit = true;
+        inv.curtail("deadline");
+        return null;
+      }
+    }
     const r = await discogsFetch(fetcher, auth, url, how, exchanges, state, inv);
+    // Cut short by the request's own budget or deadline (at the fetch or while reading the body):
+    // the lookup wasn't made, so enrichment is incomplete like a refused one.
+    if (r.cut) state.budgetHit = true;
     if (r.ok) {
       answers[url] = r.match;
       fresh = true;
@@ -819,17 +919,28 @@ async function matchDiscogs(
   };
 }
 
-/** A cached match of the shape Relay writes: a positive integer release id and its canonical Discogs URL. */
-function isDiscogsMatch(v: unknown): v is DiscogsMatch {
-  return (
-    isObj(v) &&
-    typeof v.releaseId === "number" &&
-    Number.isSafeInteger(v.releaseId) &&
-    v.releaseId > 0 &&
-    v.url === `https://www.discogs.com/release/${v.releaseId}` &&
-    (v.title === null || (isStr(v.title) && v.title.length <= 301)) &&
-    (v.how === "barcode" || v.how === "title")
-  );
+const DISCOGS_PARAMS = new Set(["barcode", "type", "per_page", "artist", "release_title", "format", "q"]);
+
+/** A cached answer's key: a Discogs search URL Relay builds, with only the parameters it uses, each plain. */
+function isDiscogsKey(k: string): boolean {
+  if (!k.startsWith(`${DISCOGS_API_ORIGIN}/database/search?`) || k.length > 1000) return false;
+  const params = [...new URLSearchParams(k.slice(k.indexOf("?") + 1)).entries()];
+  return params.every(([n, v]) => DISCOGS_PARAMS.has(n) && v.length <= 300 && !hasRecognizableSecret(v)) && params.some(([n, v]) => n === "per_page" && v === "3");
+}
+
+/**
+ * A cached answer rebuilt from the fields Relay writes: no match (null), or a positive integer
+ * release id, its canonical Discogs URL, a short title, and how it matched. `undefined` means the
+ * entry isn't valid and is skipped.
+ */
+function readAnswer(v: unknown): DiscogsMatch | null | undefined {
+  if (v === null) return null;
+  if (!isObj(v)) return undefined;
+  const { releaseId, url, title, how } = v;
+  if (typeof releaseId !== "number" || !Number.isSafeInteger(releaseId) || releaseId <= 0) return undefined;
+  const canonical = `https://www.discogs.com/release/${releaseId}`;
+  if (url !== canonical || (how !== "barcode" && how !== "title") || !safeTextOrNull(title, 301)) return undefined;
+  return { releaseId, url: canonical, title, how };
 }
 
 async function discogsFetch(
@@ -840,7 +951,7 @@ async function discogsFetch(
   exchanges: HttpExchange[],
   state: { limited: boolean; redirected: boolean },
   inv: Invocation,
-): Promise<{ ok: boolean; match: DiscogsMatch | null }> {
+): Promise<{ ok: boolean; match: DiscogsMatch | null; cut?: boolean }> {
   const started = Date.now();
   // The key and secret go in a header, never in the URL, so the trace can show the URL as is.
   const exchange: HttpExchange = { method: "GET", url: displayUrl(url), status: null, headers: {}, ms: 0 };
@@ -869,7 +980,7 @@ async function discogsFetch(
     exchange.status = res.status;
     for (const h of DISCOGS_HEADERS) {
       const v = res.headers.get(h);
-      if (v) exchange.headers[h] = sanitizeText(v, 40);
+      if (v) exchange.headers[h] = headerView(h, v);
     }
     // Workers return the 3xx itself under redirect: "manual". Status 0 (an opaque redirect in other
     // runtimes) and a response that was somehow followed are refused the same way.
@@ -887,7 +998,7 @@ async function discogsFetch(
       exchange.error = read.error.message;
       exchange.outcome = read.error.kind;
       if (read.error.kind === "deadline") inv.curtail("deadline");
-      return { ok: false, match: null };
+      return { ok: false, match: null, cut: isCut(read.error.kind) };
     }
     if (!res.ok) {
       // A Relay-written summary, not the upstream body.
@@ -910,6 +1021,6 @@ async function discogsFetch(
     exchange.ms = Date.now() - started;
     exchange.error = fetchErrorText(err, timeoutMs);
     exchange.outcome = outcomeOf(err);
-    return { ok: false, match: null };
+    return { ok: false, match: null, cut: isCut(exchange.outcome) };
   }
 }
