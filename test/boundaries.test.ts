@@ -5,12 +5,12 @@
 // Everything here uses synthetic hosts, fake credentials, and in-memory fetch and cache doubles.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getJson } from "../src/cache";
+import { getJson, putJson } from "../src/cache";
 import { cacheKey, createHandler } from "../src/index";
 import { PAGE_HTML } from "../src/page";
 import { inspect } from "../src/inspect";
 import { Invocation, readBounded, REQUEST_LIMIT } from "../src/limits";
-import { EMBEDDED_INVALID, EMBEDDED_TOO_DEEP, EMBEDDED_TOO_LONG, isShareableUrl, MAX_EMBEDDED_CHARS, MAX_EMBEDDED_SHOWN, publicUrl, redactValue, sanitizeText, sliceUnits } from "../src/redact";
+import { displayUrl, EMBEDDED_INVALID, EMBEDDED_TOO_DEEP, EMBEDDED_TOO_LONG, isShareableUrl, MAX_EMBEDDED_CHARS, MAX_EMBEDDED_SHOWN, nameOf, publicUrl, redactValue, sanitizeText, sliceUnits } from "../src/redact";
 import { runSample, SAMPLE_DOMAINS } from "../src/sample";
 import { CATALOG_LIMITS, descText, discogsSearchLink, parseQuery, searchStores, toListings } from "../src/search";
 import type { Fetcher } from "../src/types";
@@ -1377,5 +1377,277 @@ describe("trace summaries are Relay's own; upstream values are checked before th
       expect(view.pagination).toEqual({ limit: 20, has_more: false });
       if (trace.result.content) expect(trace.result).toMatchObject({ isError: false, content: [{ type: "text", text: "[JSON, shown parsed below]" }] });
     }
+  });
+});
+
+// ---------- seven finite corrections: OAuth credentials, key context, names and paths, outcome codes,
+// MCP diagnostic bounds, inspector timeouts, and final deadline boundaries ----------
+
+const AS_URL = "https://accounts.platform.example/.well-known/oauth-authorization-server/authentication/1001";
+
+describe("OAuth credential fields are protected and OAuth metadata stays visible", () => {
+  it("hides authorization_code and code_verifier values of every type, natively and embedded, through the Worker and its cache", async () => {
+    const cache = installCache();
+    const as = JSON.parse(fixture("platform.as.json"));
+    as.authorization_code = "q7opaqueAC";
+    as.code_verifier = 98765432123;
+    as.example = { authorization_code: ["q7opaqueARR"], code_verifier: { v: "q7opaqueOBJ" } };
+    as.notes = json({ code_verifier: "q7opaqueEMB", auth_code: "q7opaqueAUTH" });
+    vi.stubGlobal("fetch", fakeNet({ ...searchRoutes(), [AS_URL]: json(as) }));
+    const r = await get(worker().h, `/api/inspect?domain=${STORE}&fallback=0.4`);
+    const outer = cache.puts.filter((p) => p.key.includes("/inspect?"));
+    expect(outer).toHaveLength(1);
+    for (const text of [r.text, outer[0]!.body]) {
+      expect(text).not.toContain("q7opaque");
+      expect(text).not.toContain("98765432123");
+      // Public OAuth metadata, including the grant named authorization_code and the PKCE method, stays.
+      expect(text).toContain("authentication/1001/oauth/token");
+      expect(text).toContain("authentication/1001/oauth/authorize");
+      expect(text).toContain("dev.ucp.shopping.catalog.search:read");
+      expect(text).toContain("refresh_token");
+      expect(text).toContain("S256");
+    }
+    const shown = JSON.parse((r.body.steps as { exchanges: { url: string; body?: string }[] }[]).flatMap((s) => s.exchanges).find((e) => e.url === AS_URL)!.body!);
+    expect(shown.grant_types_supported).toContain("authorization_code");
+    expect(shown.code_challenge_methods_supported).toEqual(["S256"]);
+    expect(shown.authorization_code).toBe("[redacted]");
+    expect(shown.code_verifier).toBe("[redacted]");
+  });
+});
+
+describe("embedded key objects keep their key context", () => {
+  it("hides private and symmetric members of malformed keys, native or embedded in a string, and keeps public members and ordinary q", async () => {
+    const cache = installCache();
+    const ucp = JSON.parse(fixture("platform.ucp.json"));
+    ucp.ucp.key_native = { signing_key: { d: "q7nativeD" }, keys: [{ k: "q7nativeK" }] };
+    ucp.ucp.key_text = {
+      signing_key: json({ d: "q7embedD" }),
+      keys: [json({ k: "q7embedK" })],
+      nested: { jwks: json({ keys: [{ k: "q7embedNK" }] }) },
+      jwk: json({ crv: "P-256", x: "PUBLICXEMB", d: "q7embedD2" }),
+      search: json({ q: "Aja-public", page: 2 }),
+    };
+    vi.stubGlobal("fetch", fakeNet({ ...searchRoutes(), [UCP_URL]: json(ucp) }));
+    const r = await get(worker().h, `/api/inspect?domain=${STORE}&fallback=0.4`);
+    const outer = cache.puts.filter((p) => p.key.includes("/inspect?"));
+    expect(outer).toHaveLength(1);
+    for (const text of [r.text, outer[0]!.body]) {
+      expect(text).not.toContain("q7native");
+      expect(text).not.toContain("q7embed");
+      expect(text).toContain("PUBLICXEMB");
+      expect(text).toContain("Aja-public");
+    }
+  });
+});
+
+describe("diagnostic names and URL paths don't carry recognizable credentials", () => {
+  it("leaves out object names that carry a credential or URL userinfo, and keeps ordinary names", () => {
+    const out = JSON.stringify(redactValue({ sk_live_MARKERname0123456789: 1, "https://u:MARKERpw@h.example/x": 2, "dev.ucp.shopping": 3, "orders:read": "See your orders" }));
+    expect(out).not.toContain("MARKER");
+    expect(out).toContain('"dev.ucp.shopping":3');
+    expect(out).toContain('"orders:read":"See your orders"');
+    expect(nameOf("u:MARKERpw@h.example")).toBe("(a name Relay doesn't show)");
+    expect(nameOf("dev.ucp.shopping.catalog.search")).toBe("dev.ucp.shopping.catalog.search");
+  });
+
+  it("withholds credential path segments, including percent-encoded ones, and keeps ordinary paths", () => {
+    for (const raw of ["https://example.com/files/sk_live_MARKERpath0123456789/poppy.json", "https://example.com/files/%73k_live_MARKERenc0123456789/poppy.json"]) {
+      const shown = displayUrl(raw);
+      expect(shown, raw).not.toContain("MARKER");
+      expect(shown, raw).toMatch(/^https:\/\/example\.com\/files\/.+\/poppy\.json$/);
+    }
+    for (const ok of ["https://www.records.example/products/steely-dan-aja-1977", "https://accounts.platform.example/authentication/1001/oauth/token", `${MCP}?shop=records`]) expect(displayUrl(ok)).toBe(ok);
+  });
+
+  it("keeps credential path segments out of Location headers and exchange URLs through the Worker, and routing still works", async () => {
+    const cache = installCache();
+    const as = JSON.parse(fixture("platform.as.json"));
+    as["sk_live_MARKERasname0123456789"] = "x";
+    const routes: Record<string, Route> = { ...searchRoutes(), [AS_URL]: json(as) };
+    routes["https://example.com/.well-known/poppy.json"] = { status: 302, headers: { location: "/files/%73k_live_MARKERloc0123456789/poppy.json" } };
+    vi.stubGlobal("fetch", fakeNet(routes));
+    const w = worker();
+    const redirected = await get(w.h, "/api/inspect?domain=example.com");
+    const platform = await get(w.h, `/api/inspect?domain=${STORE}&fallback=0.4`);
+    for (const text of [redirected.text, platform.text, ...cache.puts.map((p) => p.body)]) expect(text).not.toContain("MARKER");
+    expect(redirected.text).toContain("https://example.com/files/");
+    expect(platform.body.verdict).toBe("usable");
+    const searched = await get(w.h, `/api/search?q=Aja&stores=${STORE}`);
+    expect(searched.body.stores[0].status).toBe("ok");
+  });
+
+  it("shows only supported pagination fields and safe omitted names in catalog traces", async () => {
+    const doc = JSON.parse(fixture("platform.search.json"));
+    doc.result.structuredContent.pagination = { limit: 20, total: 40, offset: 0, has_more: true, access_token_ttl: 3600, session_count: 7, foo: 2, cursor: "abc" };
+    doc.result.structuredContent["u:MARKERpw@h.example"] = 1;
+    const r = await searchStores("Aja", [STORE], { fetcher: fakeNet({ ...PLATFORM_ROUTES, [MCP]: json(doc) }), profileUrl: PROFILE });
+    const trace = JSON.parse(r.stores[0]!.exchanges.find((e) => e.method === "POST")!.body!);
+    expect(trace.result.structuredContent.pagination).toEqual({ limit: 20, total: 40, offset: 0, has_more: true });
+    expect(json(r)).not.toContain("MARKER");
+    expect(trace.result.structuredContent.omitted).toContain("(a name Relay doesn't show)");
+    expect(r.listings.length).toBeGreaterThan(0);
+  });
+});
+
+describe("one outcome-code policy for notes, traces and the cache", () => {
+  const OTHER = "other.example";
+  const OTHER_PLATFORM = "other-platform.example";
+  const errorBody = { ucp: { version: "2026-08-25", status: "error" }, messages: [{ type: "error", code: "sk_live_MARKERucp0123456789" }, { type: "error", code: "out_of_stock" }] };
+  for (const [form, response] of [
+    ["structured", { jsonrpc: "2.0", id: 1, result: { structuredContent: errorBody } }],
+    ["text", { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: json(errorBody) }] } }],
+  ] as const) {
+    it(`keeps credential-shaped UCP codes out of the store note, trace and outer cache (${form} error)`, async () => {
+      const cache = installCache();
+      vi.stubGlobal("fetch", fakeNet({ ...PLATFORM_ROUTES, [MCP]: json(response), ...routesFor(OTHER, OTHER_PLATFORM) }));
+      const r = await get(worker().h, `/api/search?q=Aja&stores=${STORE},${OTHER}`);
+      const store = r.body.stores.find((s: { store: string }) => s.store === STORE);
+      expect(store.note).toBe("UCP error: out_of_stock");
+      expect(r.body.stores.find((s: { store: string }) => s.store === OTHER).status).toBe("ok");
+      expect(r.body.listings.length).toBeGreaterThan(0);
+      expect(r.body.coverage.complete).toBe(true);
+      const outer = cache.puts.filter((p) => p.key.includes("/search?"));
+      expect(outer).toHaveLength(1);
+      for (const text of [r.text, outer[0]!.body]) {
+        expect(text).not.toContain("MARKER");
+        expect(text).toContain("out_of_stock");
+      }
+    });
+  }
+});
+
+describe("MCP diagnostic text is bounded before it is parsed", () => {
+  const sc = () => JSON.parse(fixture("platform.search.json")).result.structuredContent;
+  it("doesn't parse overlong or over-deep diagnostic text, and still extracts the structured catalog", async () => {
+    const long = json({ ucp: { version: "2026-08-25" }, pad: "x".repeat(MAX_EMBEDDED_CHARS) });
+    const deep = `${'{"a":'.repeat(62)}1${"}".repeat(62)}`;
+    const parse = vi.spyOn(JSON, "parse");
+    const response = { jsonrpc: "2.0", id: 1, result: { structuredContent: sc(), content: [{ type: "text", text: long }, { type: "text", text: deep }, { type: "text", text: json({ note: "shallow-public" }) }] } };
+    const r = await searchStores("Aja", [STORE], { fetcher: fakeNet({ ...PLATFORM_ROUTES, [MCP]: json(response) }), profileUrl: PROFILE });
+    expect(parse.mock.calls.some(([t]) => t === long || t === deep)).toBe(false);
+    parse.mockRestore();
+    const trace = JSON.parse(r.stores[0]!.exchanges.find((e) => e.method === "POST")!.body!);
+    expect(trace.result.content[0]).toEqual({ type: "text", text: EMBEDDED_TOO_LONG });
+    expect(trace.result.content[1]).toEqual({ type: "text", text: EMBEDDED_TOO_DEEP });
+    expect(trace.result.content[2].text).toBe("[JSON, shown parsed below]");
+    expect(r.listings.length).toBeGreaterThan(0);
+  });
+
+  it("still extracts a legitimate catalog larger than the diagnostic limit from text content", async () => {
+    const big = sc();
+    big.products = Array.from({ length: 40 }, (_, i) => ({ ...big.products[0], id: `gid://shop/Product/${i + 1}`, description: { plain: "Original 1977 US pressing. ".repeat(20) } }));
+    const text = json(big);
+    expect(text.length).toBeGreaterThan(MAX_EMBEDDED_CHARS);
+    const r = await searchStores("Aja", [STORE], { fetcher: fakeNet({ ...PLATFORM_ROUTES, [MCP]: json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } }) }), profileUrl: PROFILE });
+    expect(r.stores[0]!.status).toBe("ok");
+    expect(r.listings.length).toBeGreaterThan(0);
+    const trace = JSON.parse(r.stores[0]!.exchanges.find((e) => e.method === "POST")!.body!);
+    expect(trace.result.content[0].text).toBe(EMBEDDED_TOO_LONG);
+  });
+});
+
+describe("a direct inspection whose discovery timed out is a transient error", () => {
+  const ALT = `https://${STORE}/poppy/1.0.json`;
+  const poppy = () => ({ ...JSON.parse(fixture("platform-0.4.poppy.json")), supported_versions: { "1.0": ALT } });
+
+  it("reports an alternate-document or UCP timeout as an error with its trace, no-store and not cached, and retries warm", async () => {
+    for (const [name, slowUrl, path] of [
+      ["alternate document", ALT, `/api/inspect?domain=${STORE}`],
+      ["UCP profile", UCP_URL, `/api/inspect?domain=${STORE}&fallback=0.4`],
+    ] as const) {
+      const cache = installCache();
+      const healthy = fakeNet({ ...searchRoutes(), [POPPY_URL]: json(poppy()) });
+      const net: Fetcher = async (url, init) => (url === slowUrl ? (healthy.calls.push({ url, init }), stalled()) : healthy(url, init));
+      vi.stubGlobal("fetch", net);
+      const w = worker(() => new Invocation({ upstreamTimeoutMs: 40 }));
+      for (const run of ["cold", "warm"]) {
+        const r = await get(w.h, path);
+        expect(r.body.verdict, `${name} ${run}`).toBe("error");
+        expect(r.body.coverage.stoppedBy, `${name} ${run}`).toBeNull();
+        expect(r.res.headers.get("cache-control"), `${name} ${run}`).toBe("no-store");
+        expect(r.res.headers.get("x-relay-cache"), `${name} ${run}`).toBe("miss");
+        expect((r.body.steps as { exchanges: { outcome?: string }[] }[]).some((s) => s.exchanges.some((e) => e.outcome === "timeout")), `${name} ${run}`).toBe(true);
+      }
+      expect(healthy.calls.filter((c) => c.url === POPPY_URL), name).toHaveLength(2);
+      expect(cache.puts.some((p) => p.key.includes("/inspect?")), name).toBe(false);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("still caches and reuses a definitive verdict", async () => {
+    const cache = installCache();
+    vi.stubGlobal("fetch", fakeNet({ ...searchRoutes(), [POPPY_URL]: json(poppy()), [ALT]: { status: 404, body: "Not found" } }));
+    const w = worker();
+    const cold = await get(w.h, `/api/inspect?domain=${STORE}`);
+    expect(cold.body.verdict).toBe("not-usable");
+    expect(cold.res.headers.get("cache-control")).toMatch(/^public/);
+    expect(cache.puts.some((p) => p.key.includes("/inspect?"))).toBe(true);
+    const warm = await get(w.h, `/api/inspect?domain=${STORE}`);
+    expect(warm.res.headers.get("x-relay-cache")).toBe("hit");
+  });
+});
+
+describe("final deadline boundaries", () => {
+  /** An invocation whose clock crosses the deadline right after the nth cache reservation. */
+  const crossesAfter = (n: number) => {
+    const inv = new Invocation();
+    let ops = 0;
+    let crossed = false;
+    const expired = inv.expired.bind(inv);
+    const cacheOp = inv.cacheOp.bind(inv);
+    inv.expired = () => crossed || expired();
+    inv.cacheOp = () => {
+      const ok = cacheOp();
+      if (ok && ++ops === n) crossed = true;
+      return ok;
+    };
+    return inv;
+  };
+
+  it("doesn't decode an inner entry when the deadline passes during its body read", async () => {
+    installCache().store.set(`https://cache.relay.internal/${encodeURIComponent("k")}`, { body: json({ v: "LATE_DECODE" }), headers: [] });
+    const live = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const parse = vi.spyOn(JSON, "parse");
+    expect(await getJson("k", { live })).toBeNull();
+    expect(parse.mock.calls.some(([t]) => String(t).includes("LATE_DECODE"))).toBe(false);
+    parse.mockRestore();
+    expect(await getJson("k", { live: () => true })).toEqual({ v: "LATE_DECODE" });
+  });
+
+  it("doesn't start an inner write when the deadline passes after it was reserved", async () => {
+    const cache = installCache();
+    await putJson("k", { v: 1 }, 60, { live: () => false });
+    expect(cache.puts).toHaveLength(0);
+    await putJson("k", { v: 1 }, 60, { live: () => true });
+    expect(cache.puts).toHaveLength(1);
+    // Through search: the discovery write is the second cache reservation.
+    const c2 = installCache();
+    const r = await searchStores("Aja", [STORE], { fetcher: fakeNet(searchRoutes()), profileUrl: PROFILE, invocation: crossesAfter(2) });
+    expect(r.stores[0]!.status).toBe("ok");
+    expect(c2.puts.some((p) => p.key.includes("discovery"))).toBe(false);
+  });
+
+  it("doesn't start the outer write when the deadline passes after it was reserved, and still answers", async () => {
+    const cache = installCache();
+    vi.stubGlobal("fetch", fakeNet(searchRoutes()));
+    const r = await get(worker(() => crossesAfter(2)).h, `/api/inspect?domain=${STORE}&fallback=0.4`);
+    expect(r.res.status).toBe(200);
+    expect(r.body.verdict).toBe("usable");
+    expect(cache.puts.some((p) => p.key.includes("response-cache"))).toBe(false);
+    // On time, the same request is written.
+    const onTime = installCache();
+    await get(worker().h, `/api/inspect?domain=${STORE}&fallback=0.4`);
+    expect(onTime.puts.some((p) => p.key.includes("response-cache"))).toBe(true);
+  });
+
+  it("cancels the body of an outer match that arrives after the deadline", async () => {
+    let cancelled = false;
+    const late = () => new Response(new ReadableStream({ pull: () => new Promise<void>(() => {}), cancel: () => { cancelled = true; } }), { headers: { "content-type": "application/json", "x-relay-complete": "1" } });
+    vi.stubGlobal("caches", { default: { match: async (req: Request) => (req.url.includes("response-cache") ? (await sleep(150), late()) : undefined), put: async () => {} } });
+    vi.stubGlobal("fetch", fakeNet(searchRoutes()));
+    const r = await get(worker(() => new Invocation({ deadlineMs: 80 })).h, `/api/search?q=Aja&stores=${STORE}`);
+    expect(r.res.headers.get("cache-control")).toBe("no-store");
+    await sleep(250);
+    expect(cancelled).toBe(true);
   });
 });

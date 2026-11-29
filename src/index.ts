@@ -66,10 +66,14 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, newInvo
     if ("error" in norm) return json(await inspect(url.searchParams.get("domain") ?? "", fetch, new Date(), { fallback04, invocation: inv }), 200, { "cache-control": "no-store" });
     const key = cacheKey(url, "inspect", { domain: norm.host, fallback: fallback04 ? "0.4" : "" });
     return cached("inspect", key, inv, ctx, async () => {
-      const { report, cut } = await inspectWithRouting(norm.host, fetch, new Date(), { fallback04, invocation: inv });
+      const { report, cut, timedOut } = await inspectWithRouting(norm.host, fetch, new Date(), { fallback04, invocation: inv });
       const coverage = inv.coverage();
       const complete = coverage.complete && !cut;
-      return { body: { ...report, coverage: { ...coverage, complete } }, complete };
+      // A discovery document that hit its own timeout (the first one, an alternate version, or the
+      // UCP profile) leaves no definitive verdict: the answer is a transient error that keeps the
+      // trace, and it is never cached. It isn't one of Relay's limits, so coverage is unchanged.
+      const verdict = timedOut ? { verdict: "error" as const, headline: "One of this domain's discovery documents didn't answer in time, so Relay can't give a verdict yet. Try again." } : {};
+      return { body: { ...report, ...verdict, coverage: { ...coverage, complete } }, complete: complete && !timedOut };
     });
   }
 
@@ -150,7 +154,10 @@ type Route = "inspect" | "search" | "sample";
 async function cached(route: Route, key: Request, inv: Invocation, ctx: ExecutionContext, make: () => Promise<{ body: unknown; complete: boolean }>, share = true): Promise<Response> {
   const cache = share ? (globalThis as unknown as { caches?: { default: Cache } }).caches?.default : undefined;
   if (cache && inv.cacheOp()) {
-    const read = await inv.within(cache.match(key));
+    const match = cache.match(key);
+    const read = await inv.within(match);
+    // A match that settles after the deadline is never used: its body is cancelled when it arrives.
+    if (!read.ok) match.then((late) => cancelBody(late?.body), () => {});
     const hit = read.ok ? read.value : undefined;
     if (hit) {
       const body = await validHit(route, hit, inv);
@@ -164,7 +171,10 @@ async function cached(route: Route, key: Request, inv: Invocation, ctx: Executio
   if (cache && store) {
     const stored = new Response(res.clone().body, res);
     stored.headers.set(COMPLETE_HEADER, "1");
-    ctx.waitUntil(inv.within(cache.put(key, stored)));
+    // Checked again immediately before the write starts: a deadline that passed after the write was
+    // reserved means it isn't started (the reservation stays counted).
+    if (inv.expired()) cancelBody(stored.body);
+    else ctx.waitUntil(inv.within(cache.put(key, stored)));
   }
   return res;
 }

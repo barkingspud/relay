@@ -10,7 +10,7 @@ import { depthWithin, MAX_JSON_DEPTH, parseBoundedJson } from "./limits";
 // `code`, a payment handler's `merchant_id`, a detached JWS `signature`); `publicInContext`
 // lists those contexts. Everywhere else the name alone hides the value.
 const SENSITIVE_NAME =
-  /(token|secret|password|passwd|credential|api[_-]?key|private[_-]?key|jwt|signature|merchant[_-]?id|authorization|cookie|session|^code|device_code|user_code)$/i;
+  /(token|secret|password|passwd|credential|api[_-]?key|private[_-]?key|jwt|signature|merchant[_-]?id|authorization|cookie|session|^code|device_code|user_code|auth(?:orization)?_code|code_verifier)$/i;
 // JWK members that are private or symmetric key material: EC/OKP `d`, symmetric `k`, and RSA
 // `p`, `q`, `dp`, `dq`, `qi`, `oth`. They are hidden inside key-shaped objects (see `keyShaped`),
 // whatever their value type; elsewhere these short names are ordinary words (`q` is usually a search).
@@ -104,14 +104,20 @@ function redactInner(value: unknown, ctx: Ctx, depth: number): unknown {
     // A UCP service binding's `endpoint` is the routing URL Relay may call, so the trace shows it
     // exactly as the structured endpoint fields do: in full only when it is safe to share.
     if (ctx.key === "endpoint" && ctx.path.includes("services") && /^https?:\/\//i.test(value)) return publicUrl(value);
-    return redactEmbedded(value, depth);
+    return redactEmbedded(value, ctx, depth);
   }
   // Array items inherit the array's key and context, so `{"secret": ["a", "b"]}` hides both.
   if (Array.isArray(value)) return value.map((v) => redactInner(v, ctx, depth + 1));
   if (isRecord(value)) {
     const shaped = keyShaped(value, ctx.key);
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = redactInner(v, { key: k, parent: value, path: [...ctx.path, k], keyShaped: shaped }, depth + 1);
+    let unsafe = 0;
+    for (const [k, v] of Object.entries(value)) {
+      // A name that carries a recognizable credential or URL userinfo is left out with its value.
+      if (unsafeName(k)) unsafe++;
+      else out[k] = redactInner(v, { key: k, parent: value, path: [...ctx.path, k], keyShaped: shaped }, depth + 1);
+    }
+    if (unsafe) out[UNSAFE_NAMES] = `[${unsafe} field${unsafe === 1 ? "" : "s"} with a name Relay doesn't show]`;
     return out;
   }
   return value;
@@ -123,7 +129,7 @@ function redactInner(value: unknown, ctx: Ctx, depth: number): unknown {
  * and capped. Anything that starts like JSON but is too long, too deep, or not JSON gets a fixed
  * marker: it is never shown raw.
  */
-function redactEmbedded(s: string, depth: number): string {
+function redactEmbedded(s: string, ctx: Ctx, depth: number): string {
   const t = s.trimStart();
   if (!t.startsWith("{") && !t.startsWith("[")) return redactString(s);
   if (s.length > MAX_EMBEDDED_CHARS) return EMBEDDED_TOO_LONG;
@@ -131,7 +137,26 @@ function redactEmbedded(s: string, depth: number): string {
   if (remaining < 1) return EMBEDDED_TOO_DEEP;
   const parsed = parseBoundedJson(s, remaining);
   if (!parsed.ok) return parsed.reason === "too-deep" ? EMBEDDED_TOO_DEEP : EMBEDDED_INVALID;
-  return boundedJson(redactInner(parsed.value, { path: [], keyShaped: false }, depth + 1), MAX_EMBEDDED_SHOWN, true);
+  // The parsed value keeps the context of the string that held it (its key, parent and path), so
+  // an embedded key object is recognized exactly as the same object written natively would be.
+  return boundedJson(redactInner(parsed.value, ctx, depth + 1), MAX_EMBEDDED_SHOWN, true);
+}
+
+/** The placeholder name under which an object's left-out field names are counted. */
+const UNSAFE_NAMES = "(names not shown)";
+const USERINFO = /^[^\s/@]*:[^\s/@]*@|:\/\/[^\s/]*@/;
+
+/** A field name that carries a recognizable credential or URL userinfo, decoded or not. */
+function unsafeName(k: string): boolean {
+  return hasRecognizableSecret(k) || USERINFO.test(k) || hasRecognizableSecret(safeDecode(k));
+}
+
+function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
 }
 
 /** True when text carries a credential Relay recognizes (a JWT, a bearer value, a key=value secret, a prefixed API key). */
@@ -239,7 +264,8 @@ export function boundedJson(value: unknown, max: number, compact = false): strin
 // ---------- Typed diagnostic values ----------
 
 /** A short plain token: what a diagnostic may quote from a document. */
-const PLAIN_TOKEN = /^[A-Za-z0-9._:@+\/-]{1,64}$/;
+// No `@`, so a name or quoted value can't carry URL userinfo (`user:pass@host`).
+const PLAIN_TOKEN = /^[A-Za-z0-9._:+\/-]{1,64}$/;
 
 /**
  * A document value as a diagnostic sentence may name it: a short plain token or number quoted,
@@ -335,8 +361,13 @@ export function displayUrl(raw: string): string {
   } catch {
     return "[unparseable URL]";
   }
+  // A path segment carrying a recognizable credential, as written or percent-decoded, is withheld.
+  const segments = u.pathname.split("/");
+  const cleaned = segments.map((seg) => (seg && (hasRecognizableSecret(seg) || hasRecognizableSecret(safeDecode(seg))) ? REDACTED : seg));
+  const pathChanged = cleaned.some((seg, i) => seg !== segments[i]);
   // Nothing to remove: keep the URL exactly as written, so exact-match checks read true.
-  if (!/[@?#]/.test(raw) && !/\s/.test(raw)) return raw;
+  if (!pathChanged && !/[@?#]/.test(raw) && !/\s/.test(raw)) return raw;
+  if (pathChanged) u.pathname = cleaned.join("/");
   u.username = "";
   u.password = "";
   u.hash = "";

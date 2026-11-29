@@ -45,7 +45,8 @@ export async function getJson<T>(key: string, opts: ReadOptions = {}): Promise<T
       return null;
     }
     const body = await readBounded(hit, opts.maxBytes ?? DEFAULT_MAX_BYTES, opts.deadline);
-    if (!body.ok) return null;
+    // The deadline can pass while the body is read: then the entry isn't decoded either.
+    if (!body.ok || (opts.live && !opts.live())) return null;
     const parsed = parseBoundedJson(body.text);
     return parsed.ok ? (parsed.value as T) : null;
   } catch {
@@ -53,11 +54,17 @@ export async function getJson<T>(key: string, opts: ReadOptions = {}): Promise<T
   }
 }
 
-export async function putJson(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+/**
+ * Write one entry. `live` is checked after the value is serialized, immediately before the write
+ * starts: false (the request has no time left) means the write isn't started.
+ */
+export async function putJson(key: string, value: unknown, ttlSeconds: number, opts: { live?: () => boolean } = {}): Promise<void> {
   const cache = store();
   if (!cache) return;
   try {
-    await cache.put(req(key), new Response(JSON.stringify(value), { headers: { "content-type": "application/json", "cache-control": `public, max-age=${ttlSeconds}` } }));
+    const body = JSON.stringify(value);
+    if (opts.live && !opts.live()) return;
+    await cache.put(req(key), new Response(body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${ttlSeconds}` } }));
   } catch {
     /* caching is best effort */
   }

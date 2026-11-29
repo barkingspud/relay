@@ -5,9 +5,9 @@
 
 import { getJson, putJson } from "./cache";
 import { inspectWithRouting, type Routing } from "./inspect";
-import { cancelBody, type Coverage, Invocation, isCut, mapLimit, outcomeOf, parseBoundedJson, readBounded, STORE_CONCURRENCY } from "./limits";
+import { cancelBody, type Coverage, Invocation, isCut, mapLimit, MAX_JSON_DEPTH, outcomeOf, parseBoundedJson, readBounded, STORE_CONCURRENCY } from "./limits";
 import { checkDestination, fetchErrorText, normalizeHost, USER_AGENT } from "./net";
-import { boundedJson, displayUrl, hasRecognizableSecret, headerView, isSensitiveKey, isShareableUrl, looksSecret, MAX_SHOWN_BODY, nameOf, publicUrl, sanitizeText, sliceUnits, wellFormed } from "./redact";
+import { boundedJson, displayUrl, EMBEDDED_TOO_DEEP, EMBEDDED_TOO_LONG, hasRecognizableSecret, headerView, isShareableUrl, looksSecret, MAX_EMBEDDED_CHARS, MAX_SHOWN_BODY, nameOf, publicUrl, sanitizeText, sliceUnits, wellFormed } from "./redact";
 import type { Fetcher, HttpExchange, Report } from "./types";
 
 type Json = Record<string, unknown>;
@@ -279,7 +279,7 @@ export async function searchStores(
     return { record, cached: false, cut, timedOut };
   };
   const perStore = await mapLimit(stores, STORE_CONCURRENCY, (d) => searchOne(d, query, fetcher, opts.profileUrl, discover, inv));
-  if (fresh && inv.cacheOp()) await inv.within(putJson(discoveryKey, known, 3600));
+  if (fresh && inv.cacheOp()) await inv.within(putJson(discoveryKey, known, 3600, { live: () => !inv.expired() }));
   const listings = perStore.flatMap((r) => r.listings);
   // Exact title phrase first, then pressing hints matched, then in stock, then cheapest. This orders records, not stores.
   listings.sort(
@@ -542,8 +542,14 @@ function contentView(c: unknown): unknown {
   if (!isObj(c)) return OMITTED;
   const type = c.type === "text" || c.type === "resource" || c.type === "image" ? c.type : "other";
   if (!isStr(c.text)) return { type };
-  const parsed = parseBoundedJson(c.text);
-  if (parsed.ok && isObj(parsed.value)) return { type, text: "[JSON, shown parsed below]", parsed: ucpView(parsed.value) };
+  // The diagnostic view parses text with the same input and remaining-depth limits as other
+  // embedded JSON. Catalog extraction (`extractResult`) parses it separately, under the MCP body cap.
+  if (/^\s*[[{]/.test(c.text)) {
+    if (c.text.length > MAX_EMBEDDED_CHARS) return { type, text: EMBEDDED_TOO_LONG };
+    const parsed = parseBoundedJson(c.text, MCP_TEXT_DEPTH);
+    if (!parsed.ok && parsed.reason === "too-deep") return { type, text: EMBEDDED_TOO_DEEP };
+    if (parsed.ok && isObj(parsed.value)) return { type, text: "[JSON, shown parsed below]", parsed: ucpView(parsed.value) };
+  }
   return { type, text: `[omitted: ${c.text.length} characters of text from the store]` };
 }
 
@@ -558,6 +564,21 @@ const PUBLIC_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
 /** An upstream code, version, status or id the trace may show: a short plain token that isn't credential-shaped. */
 const publicToken = (v: unknown, re: RegExp = PUBLIC_CODE): v is string => isStr(v) && re.test(v) && !looksSecret(v) && !hasRecognizableSecret(v);
 const OMITTED = "[omitted: text from the store]";
+/** Nesting left for MCP text content, which sits four levels down (response, result, content, item). */
+const MCP_TEXT_DEPTH = MAX_JSON_DEPTH - 5;
+/** The pagination fields a catalog trace shows, each with the one type it may have. */
+const PAGINATION_FIELDS: Record<string, "number" | "boolean"> = {
+  limit: "number",
+  offset: "number",
+  page: "number",
+  page_size: "number",
+  total: "number",
+  total_count: "number",
+  count: "number",
+  has_more: "boolean",
+  has_next_page: "boolean",
+  has_previous_page: "boolean",
+};
 
 /**
  * Catalog or UCP content as the trace shows it: the UCP version and status, message codes and
@@ -578,7 +599,7 @@ function ucpView(data: Json): Json {
     out.messages = data.messages.slice(0, 20).map((m) => (isObj(m) ? { ...(publicToken(m.code) ? { code: m.code } : {}), ...(publicToken(m.type, /^[a-z_]{1,32}$/) ? { type: m.type } : {}), content: OMITTED } : OMITTED));
   if ("error" in data) out.error = errorView(data.error);
   if (Array.isArray(data.products)) out.products = `[${data.products.length} product${data.products.length === 1 ? "" : "s"}, shown as listings]`;
-  if (isObj(data.pagination)) out.pagination = Object.fromEntries(Object.entries(data.pagination).filter(([k, v]) => publicToken(k) && !isSensitiveKey(k) && (typeof v === "number" || typeof v === "boolean")).slice(0, 10));
+  if (isObj(data.pagination)) out.pagination = Object.fromEntries(Object.entries(data.pagination).filter(([k, v]) => Object.prototype.hasOwnProperty.call(PAGINATION_FIELDS, k) && typeof v === PAGINATION_FIELDS[k] && (typeof v !== "number" || Number.isFinite(v))).slice(0, 10));
   return withOmitted(out, data, ["ucp", "messages", "error", "products", "pagination"]);
 }
 
@@ -627,7 +648,7 @@ function checkUcpStatus(data: Json): { ok: true; data: Json } | { ok: false; err
   if (ucp?.status === "error") {
     // Only short machine codes are shown, never free-form message content.
     const codes = Array.isArray(data.messages)
-      ? data.messages.filter(isObj).map((m) => m.code).filter((c): c is string => isStr(c) && /^[A-Za-z0-9_.-]{1,64}$/.test(c)).slice(0, 5)
+      ? data.messages.filter(isObj).map((m) => m.code).filter((c): c is string => publicToken(c)).slice(0, 5)
       : [];
     return { ok: false, error: `UCP error${codes.length ? `: ${codes.join(", ")}` : ""}` };
   }
@@ -902,7 +923,7 @@ async function matchDiscogs(
     }
     if (m) l.discogs = m;
   }
-  if (fresh && inv.cacheOp()) await inv.within(putJson(DISCOGS_CACHE_KEY, answers, 86400));
+  if (fresh && inv.cacheOp()) await inv.within(putJson(DISCOGS_CACHE_KEY, answers, 86400, { live: () => !inv.expired() }));
   const matched = listings.filter((l) => l.discogs?.releaseId).length;
   const rest = `${listings.length - matched} listing${listings.length - matched === 1 ? "" : "s"} link to a Discogs search instead (matched ${matched})`;
   return {
