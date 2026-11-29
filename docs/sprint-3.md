@@ -30,11 +30,11 @@ Each slice can be demoed on its own.
 These are generic Poppy 1.0 requirements. How a given vendor exposes them is in that vendor's docs, so check each one in your demo tenant.
 
 1. **A domain that serves `/.well-known/poppy.json`** declaring `protocol_version` `1.0`, with an `agent.protocols` entry of `type: "poppy"`, an HTTPS `endpoint`, and a `description`. `organization.domain` must be that same host. If the vendor hosts the endpoint, the document still has to be served from a domain the demo controls (spec 3).
-2. **Signed-out first.** For 3a, the conversation endpoint only needs to accept Relay's Session header. If the endpoint verifies Session headers, it has to accept Relay's `client_id`, `https://relay.barkingspud.workers.dev/agent.json`, and fetch its JWKS from there.
+2. **Signed-out first.** For 3a, the conversation endpoint only needs to accept Relay's Session header. If the endpoint verifies Session headers, it has to accept Relay's `client_id`, `https://relay.runoutlabs.ai/agent.json`, and fetch its JWKS from there.
 3. **For sign-in (3b), an OAuth issuer** that:
    - publishes RFC 8414 metadata whose `protected_resources` lists the demo domain;
    - is named in `/.well-known/oauth-protected-resource` on that domain;
-   - accepts a URL `client_id` (Client ID Metadata Document) and `private_key_jwt` client assertions (ES256 or PS384), with Relay's redirect URI `https://relay.barkingspud.workers.dev/oauth/callback`;
+   - accepts a URL `client_id` (Client ID Metadata Document) and `private_key_jwt` client assertions (ES256 or PS384), with Relay's redirect URI `https://relay.runoutlabs.ai/oauth/callback`;
    - supports PKCE and refresh tokens, and optionally DPoP and PAR;
    - has at least one described scope that the Company Agent enforces;
    - has a demo test user account.

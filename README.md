@@ -34,7 +34,7 @@ Every response body Relay shows is redacted first: values under token-, secret-,
 
 ## Use it
 
-Live: **https://relay.barkingspud.workers.dev** ([record-store sample](https://relay.barkingspud.workers.dev/?sample=1))
+Live: **https://relay.runoutlabs.ai** ([record-store sample](https://relay.runoutlabs.ai/?sample=1))
 
 - Page: `/` (share a result with `/?domain=example.com`)
 - API: `GET /api/inspect?domain=example.com` returns the full report as JSON

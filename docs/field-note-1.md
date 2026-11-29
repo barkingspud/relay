@@ -40,10 +40,10 @@ That's most of what a crate digger's agent needs. "Find a first pressing of this
 
 Next sprint, Relay gets its own identity as a personal agent: a client metadata document, signing keys, and real Session headers. That lets it go past the front door to the endpoints that need a Session, such as the tasks endpoint, where a company says what it doesn't offer through the protocol.
 
-Relay is Apache-2.0 at [github.com/barkingspud/relay](https://github.com/barkingspud/relay), and the live inspector is at [relay.barkingspud.workers.dev](https://relay.barkingspud.workers.dev). It uses only the public spec and public endpoints. Try it on your own domain.
+Relay is Apache-2.0 at [github.com/barkingspud/relay](https://github.com/barkingspud/relay), and the live inspector is at [relay.runoutlabs.ai](https://relay.runoutlabs.ai). It uses only the public spec and public endpoints. Try it on your own domain.
 
 *Disclosure: I lead sales engineering at NiCE Cognigy. Relay is a personal Runout Labs project built only on the public spec and public endpoints.*
 
 ---
 
-**Method.** Nine domains chosen by hand on 28 Nov 2026 (list in `src/sample.ts`). Each was inspected with Relay, running on Cloudflare, against the pinned 1.0 spec. The aggregate is at [/api/sample](https://relay.barkingspud.workers.dev/?sample=1). Relay sends signed-out GET requests to public discovery URLs only. Findings are tallied across documents and not reported per store.
+**Method.** Nine domains chosen by hand on 28 Nov 2026 (list in `src/sample.ts`). Each was inspected with Relay, running on Cloudflare, against the pinned 1.0 spec. The aggregate is at [/api/sample](https://relay.runoutlabs.ai/?sample=1). Relay sends signed-out GET requests to public discovery URLs only. Findings are tallied across documents and not reported per store.

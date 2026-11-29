@@ -2,3 +2,7 @@ name = "relay"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
 # No bindings, no secrets. Relay only makes signed-out GET requests to public discovery URLs.
+
+# Served at relay.runoutlabs.ai. The workers.dev URL stays on so earlier links keep working.
+workers_dev = true
+routes = [{ pattern = "relay.runoutlabs.ai", custom_domain = true }]
