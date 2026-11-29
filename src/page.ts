@@ -277,7 +277,7 @@ function renderSearch(r) {
             dg ? el("a", { class: "pill", href: dg, target: "_blank", rel: "noopener" }, l.discogs.releaseId ? "Discogs " + l.discogs.releaseId + (l.discogs.how === "title" ? " (best guess)" : "") : "Find on Discogs") : null)),
         el("div", { class: "price", text: usd(l.priceMinor, l.currency) })));
     }
-    wrap.append(el("div", { class: "panel" }, el("div", { class: "eyebrow", text: "Results, cheapest first" }), ul));
+    wrap.append(el("div", { class: "panel" }, el("div", { class: "eyebrow", text: "Results: best match, then cheapest" }), ul));
   }
   const trace = el("div", { class: "panel" }, el("div", { class: "eyebrow", text: "How Relay found these" }),
     el("p", { class: "ref", text: "Each store: Poppy discovery, then a signed-out UCP catalog search naming Relay's platform profile. No token, no Session header yet." }));

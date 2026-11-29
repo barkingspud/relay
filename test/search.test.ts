@@ -54,8 +54,8 @@ describe("searchStores", () => {
     expect(store.status).toBe("ok");
     expect(store.discovery.fallback).toBe(true);
     expect(store.discovery.signedOutOnly).toBe(true);
-    // $90 NM is over budget; G+ is below VG+.
-    expect(r.listings.map((l) => l.productId)).toEqual(["gid://shop/Product/2", "gid://shop/Product/1"]);
+    // $90 NM is over budget; G+ is below VG+. The original that matches comes before the cheaper reissue.
+    expect(r.listings.map((l) => l.productId)).toEqual(["gid://shop/Product/1", "gid://shop/Product/2"]);
     const orig = r.listings.find((l) => l.productId === "gid://shop/Product/1")!;
     expect(orig.matched).toEqual(["VG+ (wanted VG+ or better)", "original", "US"]);
     expect(orig.barcodes).toEqual(["076732100614"]);
@@ -107,5 +107,51 @@ describe("platform profile", () => {
     expect(Object.keys(p.capabilities).sort()).toEqual(["dev.ucp.common.ask", "dev.ucp.shopping.catalog.lookup", "dev.ucp.shopping.catalog.search"]);
     expect(p.payment_handlers).toEqual({});
     expect(p.services["dev.ucp.shopping"][0]!.transport).toBe("mcp");
+  });
+});
+
+describe("toListings relevance", () => {
+  const prod = (title: string, extra: Record<string, unknown> = {}) => ({
+    id: title,
+    title,
+    description: { plain: "Originally released in 1977." },
+    variants: [{ id: `${title}/v`, title: "Default Title", price: { amount: 2500, currency: "USD" } }],
+    ...extra,
+  });
+  it("keeps records whose title has every search word, and drops merch, digital, and CDs", async () => {
+    const { toListings } = await import("../src/search");
+    const data = {
+      products: [
+        prod("Steely Dan - Aja [Vinyl]"),
+        prod("Steely Dan - Aja [CD]"),
+        prod("Aja T-Shirt"),
+        prod("Aja (MP3 download)"),
+        prod("Acid T-Shirt"),
+        prod("Kind of Blue LP"),
+      ],
+    };
+    const out = toListings(data, "s", "S", parseQuery("Aja original"));
+    expect(out.map((l) => l.title)).toEqual(["Steely Dan - Aja [Vinyl]"]);
+    // "Originally released" in a description doesn't make a reissue an original.
+    expect(out[0]!.missed).toContain("original");
+  });
+
+  it("keeps CDs when the search asks for one, and collapses variants to the cheapest", async () => {
+    const { toListings } = await import("../src/search");
+    const data = {
+      products: [
+        {
+          id: "p",
+          title: "Steely Dan - Aja",
+          variants: [
+            { id: "lp", title: "Vinyl LP", price: { amount: 3000, currency: "USD" } },
+            { id: "lp2", title: "Vinyl LP (used)", price: { amount: 1800, currency: "USD" } },
+            { id: "cd", title: "CD", price: { amount: 1200, currency: "USD" } },
+          ],
+        },
+      ],
+    };
+    expect(toListings(data, "s", "S", parseQuery("Aja")).map((l) => l.variantId)).toEqual(["lp2"]);
+    expect(toListings(data, "s", "S", parseQuery("Aja CD")).map((l) => l.variantId)).toEqual(["cd"]);
   });
 });

@@ -54,6 +54,13 @@ export interface ParsedQuery {
   hints: string[];
 }
 
+/** Phrases in a description that state the pressing itself, not its history ("originally released in 1977"). */
+const HINT_IN_DESCRIPTION: Record<string, RegExp> = {
+  original: /\b(original|first|1st) (us |uk |japan(ese)? )?(press|pressing)\b|\boriginal (19[4-9]\d|20[0-2]\d) (us |uk )?(press|pressing|release)\b/i,
+  US: /\b(US|USA) (original |first |1st )?(press|pressing|issue)\b/,
+  mono: /\bmono (press|pressing|mix|lp|edition)\b/i,
+};
+
 const HINT_WORDS: Record<string, RegExp> = {
   original: /\b(original|orig\.?|first (press|pressing)|1st (press|pressing))\b/i,
   reissue: /\b(reissue|repress|re-?press)\b/i,
@@ -87,7 +94,7 @@ export function parseQuery(raw: string): ParsedQuery {
     }
   }
   const text = rest
-    .replace(/\b(pressing|press|copy|vinyl|lp|record|condition)\b/gi, " ")
+    .replace(/\b(pressing|press|copy|vinyl|lp|record|condition|cd|compact disc|cassette)\b/gi, " ")
     .replace(/[,;]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -168,8 +175,13 @@ export async function searchStores(
   const query = parseQuery(raw);
   const perStore = await Promise.all(domains.map((d) => searchOne(d, query, fetcher, opts.profileUrl, now)));
   const listings = perStore.flatMap((r) => r.listings);
-  // Cheapest available first. This orders records, not stores.
-  listings.sort((a, b) => Number(b.available !== false) - Number(a.available !== false) || (a.priceMinor ?? Infinity) - (b.priceMinor ?? Infinity));
+  // Best match to what was asked, then in stock, then cheapest. This orders records, not stores.
+  listings.sort(
+    (a, b) =>
+      b.matched.length - a.matched.length ||
+      Number(b.available !== false) - Number(a.available !== false) ||
+      (a.priceMinor ?? Infinity) - (b.priceMinor ?? Infinity),
+  );
   const discogs = await matchDiscogs(listings, query, fetcher, opts.discogs);
   return { query, searchedAt: now.toISOString(), profile: opts.profileUrl, stores: perStore.map((r) => r.store), listings, discogs };
 }
@@ -327,30 +339,64 @@ function descText(d: unknown): string {
   return "";
 }
 
+const STOPWORDS = new Set(["the", "a", "an", "of", "and", "&", "by", "on", "in", "lp", "vinyl"]);
+
+export function words(s: string): string[] {
+  return s
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w && !STOPWORDS.has(w));
+}
+
+/** What a listing is, from its title, variant and type. Records are what we're after. */
+export type Format = "vinyl" | "cd" | "cassette" | "digital" | "merch" | "other";
+export function formatOf(text: string): Format {
+  if (/\b(t-?shirt|tee|hoodie|sweatshirt|tote|hat|cap|poster|slipmat|sticker|mug|socks|pin|patch|apparel)\b/i.test(text)) return "merch";
+  if (/\b(mp3|flac|wav|aiff|digital (album|download|track)|download)\b/i.test(text)) return "digital";
+  if (/\b(vinyl|lp|2lp|3lp|12"|12 inch|7"|7 inch|10"|record)\b/i.test(text)) return "vinyl";
+  if (/\b(cd|compact disc|2cd)\b/i.test(text)) return "cd";
+  if (/\b(cassette|tape|mc)\b/i.test(text)) return "cassette";
+  return "other";
+}
+
 export function toListings(data: Json, store: string, storeName: string, query: ParsedQuery): Listing[] {
   const products = Array.isArray(data.products) ? data.products.filter(isObj) : [];
+  const wanted = words(query.text);
+  const wantsCd = /\b(cd|compact disc)\b/i.test(query.raw);
   const out: Listing[] = [];
   for (const p of products) {
     const title = isStr(p.title) ? p.title : "(untitled)";
+    // Relevance: every word of the search must be in the title. Stores' search is broad; Relay is strict.
+    const titleWords = new Set(words(title));
+    if (!wanted.every((w) => titleWords.has(w))) continue;
     const description = descText(p.description);
     const media = Array.isArray(p.media) ? p.media.filter(isObj) : [];
     const image = media.find((m) => isStr(m.url))?.url as string | undefined;
+    const productType = isStr(p.product_type) ? p.product_type : "";
+    const tags = Array.isArray(p.tags) ? p.tags.filter(isStr) : [];
     const variants = Array.isArray(p.variants) && p.variants.length ? p.variants.filter(isObj) : [{}];
+    // Variants of one product collapse into one listing: the cheapest that fits.
+    let best: Listing | null = null;
     for (const v of variants) {
       const price = money(v.price) ?? money(isObj(p.price_range) ? p.price_range.min : null);
       if (query.maxPriceMinor != null && price && price.amount > query.maxPriceMinor) continue;
       const variantTitle = isStr(v.title) && !/^default title$/i.test(v.title) ? v.title : null;
-      const blob = [title, variantTitle, description, ...(Array.isArray(p.tags) ? p.tags.filter(isStr) : [])].filter(Boolean).join(" \n ");
+      const format = formatOf([variantTitle, title, productType, ...tags].filter(Boolean).join(" "));
+      if (format === "merch" || format === "digital" || format === "cassette") continue;
+      if (format === "cd" && !wantsCd) continue;
       const grade = gradeIn([variantTitle, title, description].filter(Boolean).join(" \n "));
       if (query.minGrade && grade && !gradeAtLeast(grade, query.minGrade)) continue;
+      // Pressing hints are judged on the title and variant only: descriptions of reissues
+      // often say "originally released in 1977".
+      const named = [title, variantTitle].filter(Boolean).join(" ");
       const matched: string[] = [];
       const missed: string[] = [];
       if (query.minGrade) (grade ? matched : missed).push(grade ? `${grade} (wanted ${query.minGrade} or better)` : `grade (wanted ${query.minGrade} or better)`);
-      for (const h of query.hints) (HINT_WORDS[h]!.test(blob) ? matched : missed).push(h);
-      const barcodes = Array.isArray(v.barcodes)
-        ? v.barcodes.map((b) => (isObj(b) ? b.value ?? b.code ?? b.barcode : b)).filter(isStr)
-        : [];
-      out.push({
+      for (const h of query.hints) (HINT_WORDS[h]!.test(named) || HINT_IN_DESCRIPTION[h]?.test(description) ? matched : missed).push(h);
+      const barcodes = Array.isArray(v.barcodes) ? v.barcodes.map((b) => (isObj(b) ? (b.value ?? b.code ?? b.barcode) : b)).filter(isStr) : [];
+      const listing: Listing = {
         store,
         storeName,
         productId: isStr(p.id) ? p.id : "",
@@ -368,8 +414,14 @@ export function toListings(data: Json, store: string, storeName: string, query: 
         matched,
         missed,
         discogs: null,
-      });
+      };
+      const better =
+        !best ||
+        listing.matched.length > best.matched.length ||
+        (listing.matched.length === best.matched.length && (listing.priceMinor ?? Infinity) < (best.priceMinor ?? Infinity));
+      if (better) best = listing;
     }
+    if (best) out.push(best);
   }
   return out;
 }
