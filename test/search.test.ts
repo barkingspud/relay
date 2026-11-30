@@ -28,21 +28,21 @@ describe("gradeIn", () => {
 });
 
 describe("JSON-RPC responses", () => {
-  it("reads the last data event of an SSE response", () => {
-    const body = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"products":[]}}}\n\n';
-    expect(extractResult(parseRpcBody(body, "text/event-stream"))).toMatchObject({ ok: true });
+  it("reads the matching response event of an SSE response", () => {
+    const body = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ucp":{"version":"2026-08-25"},"products":[]}}}\n\n';
+    expect(extractResult(parseRpcBody(body, "text/event-stream", 1), 1)).toMatchObject({ ok: true });
   });
 
   it("reads catalog JSON from a text content block", () => {
-    const json = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: '{"products":[]}' }] } };
-    expect(extractResult(json)).toMatchObject({ ok: true, data: { products: [] } });
+    const json = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: '{"ucp":{"version":"2026-08-25"},"products":[]}' }] } };
+    expect(extractResult(json, 1)).toMatchObject({ ok: true, data: { products: [] } });
   });
 
   it("surfaces JSON-RPC and UCP errors", () => {
-    expect(extractResult({ jsonrpc: "2.0", id: 1, error: { code: -32001, message: "invalid_profile_url" } })).toMatchObject({ ok: false });
+    expect(extractResult({ jsonrpc: "2.0", id: 1, error: { code: -32001, message: "invalid_profile_url" } }, 1)).toMatchObject({ ok: false, error: "The store answered with JSON-RPC error -32001." });
     // Free-form message content isn't passed through; short machine codes are.
-    expect(extractResult({ result: { structuredContent: { ucp: { status: "error" }, messages: [{ content: "nope" }] } } })).toMatchObject({ ok: false, error: "UCP error" });
-    expect(extractResult({ result: { structuredContent: { ucp: { status: "error" }, messages: [{ code: "invalid_query", content: "nope" }] } } })).toMatchObject({ ok: false, error: "UCP error: invalid_query" });
+    expect(extractResult({ jsonrpc: "2.0", id: 1, result: { structuredContent: { ucp: { status: "error" }, messages: [{ content: "nope" }] } } }, 1)).toMatchObject({ ok: false, error: "UCP error" });
+    expect(extractResult({ jsonrpc: "2.0", id: 1, result: { structuredContent: { ucp: { status: "error" }, messages: [{ code: "invalid_query", content: "nope" }] } } }, 1)).toMatchObject({ ok: false, error: "UCP error: invalid_query" });
   });
 });
 

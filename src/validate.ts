@@ -2,7 +2,7 @@
 // the sections it points to). Pure: no network. The inspector adds the checks that need fetches.
 
 import { describeValue, nameOf } from "./redact";
-import { KNOWN_API_TYPES, KNOWN_CONVERSATION_TYPES, KNOWN_EXTENSIONS, parseVersion } from "./spec";
+import { KNOWN_API_TYPES, KNOWN_CONVERSATION_TYPES, knownExtensionVersions, parseVersion } from "./spec";
 import type { Channel, Check, Level } from "./types";
 
 type Json = Record<string, unknown>;
@@ -212,7 +212,9 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
     else
       for (const [name, entries] of Object.entries(doc.extensions)) {
         const plain = !name.includes("/");
-        if (plain && !(name in KNOWN_EXTENSIONS))
+        // Own entries only: an upstream name such as `constructor` or `__proto__` is never a table lookup.
+        const knownVersions = knownExtensionVersions(name);
+        if (plain && !knownVersions)
           add("ext.reserved", "warn", `\`${nameOf(name)}\` is a plain name, which is reserved for extensions defined with the protocol, and 1.0 defines no such extension.`, "3.3");
         if (!plain && !/^[a-z0-9-]+(\.[a-z0-9-]+)+\//i.test(name))
           add("ext.name", "warn", `\`${nameOf(name)}\` should start with a domain its author controls.`, "3.3");
@@ -225,7 +227,6 @@ export function validateDocument(doc: Json, servedHost: string): DocumentFinding
           if (!isObj(e) || !isStr(e.version)) add("ext.version", "fail", `Each \`extensions.${nameOf(name)}\` entry needs a string \`version\`.`, "3.3");
           else versions.push(e.version);
         });
-        const knownVersions = KNOWN_EXTENSIONS[name];
         const known = !!knownVersions && versions.some((v) => knownVersions.includes(v));
         channels.push({
           kind: "extension",

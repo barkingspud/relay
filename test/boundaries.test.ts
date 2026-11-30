@@ -441,7 +441,7 @@ describe("bounded processing of accepted bodies", () => {
   });
 
   it("says when a store sent more than Relay processes", async () => {
-    const big = { jsonrpc: "2.0", id: 1, result: { structuredContent: { products: Array.from({ length: CATALOG_LIMITS.products + 5 }, (_, i) => ({ id: `gid://shop/Product/${i}`, title: "Steely Dan - Aja", variants: [{ id: `v${i}`, title: "Vinyl LP" }] })) } } };
+    const big = { jsonrpc: "2.0", id: 1, result: { structuredContent: { ucp: { version: "2026-08-25" }, products: Array.from({ length: CATALOG_LIMITS.products + 5 }, (_, i) => ({ id: `gid://shop/Product/${i}`, title: "Steely Dan - Aja", variants: [{ id: `v${i}`, title: "Vinyl LP" }] })) } } };
     const r = await searchStores("Aja", [STORE], { fetcher: fakeNet({ ...PLATFORM_ROUTES, [MCP]: json(big) }), profileUrl: PROFILE });
     expect(r.stores[0]).toMatchObject({ status: "ok", capped: true });
     expect(r.stores[0]!.note).toMatch(/first 50 products/);
@@ -462,8 +462,13 @@ describe("what reaches public output and every cache", () => {
   const OTHER_PLATFORM = "other-platform.example";
   const SAMPLE_HOST = SAMPLE_DOMAINS[0]!;
 
-  /** Discovery documents with sensitive values nested inside the fields that diagnostics describe. */
-  function markedDiscovery(host: string): Record<string, Route> {
+  /**
+   * Discovery documents with sensitive values nested inside the fields that diagnostics describe.
+   * With `malformedVersion`, the UCP marker sits in a malformed profile version (the store can then
+   * be diagnosed but not searched, RELAY-007); otherwise it sits in a capability's config, and the
+   * profile stays compatible so the catalog path is exercised too.
+   */
+  function markedDiscovery(host: string, malformedVersion = true): Record<string, Route> {
     const routes = routesFor(host, "records.platform.example", PLATFORM_ROUTES);
     const poppy = JSON.parse(fixture("platform-0.4.poppy.json").replaceAll(STORE, host));
     poppy.extensions.ucp[0].config = { api_key: "m2rx" };
@@ -475,7 +480,8 @@ describe("what reaches public output and every cache", () => {
     as.issuer = { password: "w4kp" };
     routes["https://accounts.platform.example/.well-known/oauth-authorization-server/authentication/1001"] = json(as);
     const ucp = JSON.parse(fixture("platform.ucp.json"));
-    ucp.ucp.version = { secret: "h3jd" };
+    if (malformedVersion) ucp.ucp.version = { secret: "h3jd" };
+    else ucp.ucp.capabilities["dev.ucp.common.identity_linking"][0].config = { secret: "h3jd" };
     routes[`https://${host}/.well-known/ucp`] = json(ucp);
     return routes;
   }
@@ -494,7 +500,7 @@ describe("what reaches public output and every cache", () => {
     const cache = installCache();
     const textError = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: json({ ucp: { status: "error" }, messages: [{ code: "bad_request", content: "MARKER_TXTMSG" }], debug: { session: "p5tn" } }) }] } };
     const net = fakeNet({
-      ...markedDiscovery(STORE),
+      ...markedDiscovery(STORE, false),
       [MCP]: json(textError),
       ...routesFor(OTHER, OTHER_PLATFORM),
       [`https://${OTHER_PLATFORM}/api/ucp/mcp`]: markedCatalog(),
@@ -517,10 +523,10 @@ describe("what reaches public output and every cache", () => {
     expect(net.calls.filter((c) => new Headers(c.init.headers).has("authorization")).every((c) => c.url.startsWith("https://api.discogs.com/"))).toBe(true);
 
     // All three cache layers were written, so the absence checks below aren't vacuous.
-    expect(cache.puts.some((p) => p.key.includes("response-cache.relay.internal/v6/") && p.key.includes("/inspect?"))).toBe(true);
+    expect(cache.puts.some((p) => p.key.includes("response-cache.relay.internal/v7/") && p.key.includes("/inspect?"))).toBe(true);
     expect(cache.puts.some((p) => p.key.includes("/search?"))).toBe(true);
     expect(cache.puts.some((p) => p.key.includes("/sample?"))).toBe(true);
-    expect(cache.puts.some((p) => p.key.includes(encodeURIComponent("discovery:v5:")))).toBe(true);
+    expect(cache.puts.some((p) => p.key.includes(encodeURIComponent("discovery:v6:")))).toBe(true);
     expect(cache.puts.some((p) => p.key.includes(encodeURIComponent("discogs:answers:v4")))).toBe(true);
     for (const p of cache.puts) {
       absent(p.key, "cache key");
@@ -581,8 +587,8 @@ describe("what reaches public output and every cache", () => {
     vi.stubGlobal("fetch", net);
     const w = worker();
     await get(w.h, `/api/search?q=Aja&stores=${STORE}`);
-    const record = cache.puts.find((p) => p.key.includes(encodeURIComponent("discovery:v5:")))!;
-    expect(JSON.parse(record.body)[STORE]).toMatchObject({ mcpEndpoint: MCP, catalogSearch: true });
+    const record = cache.puts.find((p) => p.key.includes(encodeURIComponent("discovery:v6:")))!;
+    expect(JSON.parse(record.body)[STORE]).toMatchObject({ mcpEndpoint: MCP, catalogSearch: true, ucpVersion: "2026-08-25" });
     const poppyBefore = net.calls.filter((c) => c.url === POPPY_URL).length;
     const postsBefore = net.calls.filter((c) => c.url === MCP).length;
     const again = await get(w.h, `/api/search?q=${encodeURIComponent("Aja LP")}&stores=${STORE}`);
@@ -969,7 +975,7 @@ describe("MCP responses in the trace keep codes and drop store-written text", ()
 // ---------- every cache layer is rebuilt on read ----------
 
 describe("cached entries are rebuilt and validated on read", () => {
-  const DISCOVERY_KEY = `https://cache.relay.internal/${encodeURIComponent(`discovery:v5:${STORE}`)}`;
+  const DISCOVERY_KEY = `https://cache.relay.internal/${encodeURIComponent(`discovery:v6:${STORE}`)}`;
   const DISCOGS_KEY = `https://cache.relay.internal/${encodeURIComponent("discogs:answers:v4")}`;
   const record = (over: Record<string, unknown> = {}, discovery: Record<string, unknown> = {}) => ({
     [STORE]: {
@@ -978,6 +984,7 @@ describe("cached entries are rebuilt and validated on read", () => {
       discovery: { verdict: "usable", headline: "Usable through the 0.4 fallback.", declaredVersion: "0.4", chosenVersion: "0.4", fallback: true, signedOutOnly: true, ...discovery },
       mcpEndpoint: MCP,
       catalogSearch: true,
+      ucpVersion: "2026-08-25",
       ...over,
     },
   });
@@ -1051,7 +1058,9 @@ describe("cached entries are rebuilt and validated on read", () => {
     expect(cache.matched.some((k) => k.includes("response-cache.relay.internal/v4/"))).toBe(false);
     expect(cache.matched.some((k) => k.includes(encodeURIComponent("discovery:v4:")))).toBe(false);
     expect(cache.matched.some((k) => k.includes(encodeURIComponent("discogs:answers:v3")))).toBe(false);
-    expect(cache.matched.some((k) => k.includes("response-cache.relay.internal/v6/"))).toBe(true);
+    expect(cache.matched.some((k) => k.includes(encodeURIComponent("discovery:v5:")))).toBe(false);
+    expect(cache.matched.some((k) => k.includes("response-cache.relay.internal/v6/"))).toBe(false);
+    expect(cache.matched.some((k) => k.includes("response-cache.relay.internal/v7/"))).toBe(true);
   });
 
   it("treats a marked outer entry that is malformed, incomplete, oversized, or has unexpected headers as a miss, and serves a valid one", async () => {
@@ -1295,7 +1304,7 @@ describe("completion means the planned work was done", () => {
 
   it("reports a capped catalog as capped and the response as complete, through the Worker", async () => {
     const cache = installCache();
-    const big = { jsonrpc: "2.0", id: 1, result: { structuredContent: { products: Array.from({ length: CATALOG_LIMITS.products + 5 }, (_, i) => ({ id: `gid://shop/Product/${i}`, title: "Steely Dan - Aja", variants: [{ id: `v${i}`, title: "Vinyl LP" }] })) } } };
+    const big = { jsonrpc: "2.0", id: 1, result: { structuredContent: { ucp: { version: "2026-08-25" }, products: Array.from({ length: CATALOG_LIMITS.products + 5 }, (_, i) => ({ id: `gid://shop/Product/${i}`, title: "Steely Dan - Aja", variants: [{ id: `v${i}`, title: "Vinyl LP" }] })) } } };
     vi.stubGlobal("fetch", fakeNet({ ...PLATFORM_ROUTES, [MCP]: json(big) }));
     const r = await get(worker().h, `/api/search?q=Aja&stores=${STORE}`);
     expect(r.body.stores[0]).toMatchObject({ status: "ok", capped: true });
@@ -1342,7 +1351,8 @@ describe("trace summaries are Relay's own; upstream values are checked before th
     expect(text).not.toContain("MARKER");
     expect(text).not.toContain("12345678");
     expect(text).not.toContain(shortJwt);
-    expect(r.stores[0]!.status).toBe("ok");
+    // The id isn't Relay's request id (RELAY-006, MCP-04), so the store fails; its trace is still shown, sanitized.
+    expect(r.stores[0]!.status).toBe("error");
     expect(trace.id).toBeUndefined();
     const sc = trace.result.structuredContent;
     expect(sc.ucp).toEqual({});
@@ -1762,10 +1772,10 @@ describe("inner cache operations check the deadline immediately before they star
 });
 
 describe("the outer response cache has its own namespace for this revision", () => {
-  it("doesn't reuse an entry under the previous v5 key, writes a fresh one under v6, and serves that", async () => {
+  it("doesn't reuse an entry under the previous v6 key, writes a fresh one under v7, and serves that", async () => {
     const path = `/api/inspect?domain=${STORE}&fallback=0.4`;
     const key = cacheKey(new URL(`https://relay.test${path}`), "inspect", { domain: STORE, fallback: "0.4" }).url;
-    const prior = key.replace("response-cache.relay.internal/v6/", "response-cache.relay.internal/v5/");
+    const prior = key.replace("response-cache.relay.internal/v7/", "response-cache.relay.internal/v6/");
     // A complete entry as an earlier producer wrote it, with output the current rules wouldn't produce.
     const seed = installCache();
     vi.stubGlobal("fetch", fakeNet(searchRoutes()));
@@ -1778,7 +1788,7 @@ describe("the outer response cache has its own namespace for this revision", () 
     const w = worker();
     const cold = await get(w.h, path);
     expect(cold.text).not.toContain("PRIOR_V5_MARKER");
-    expect(key).toContain("response-cache.relay.internal/v6/");
+    expect(key).toContain("response-cache.relay.internal/v7/");
     expect(cold.res.headers.get("x-relay-cache")).toBe("miss");
     expect(cold.body.verdict).toBe("usable");
     expect(cache.puts.filter((p) => p.key.includes("/inspect?")).map((p) => p.key)).toEqual([key]);

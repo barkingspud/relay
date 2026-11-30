@@ -18,9 +18,11 @@ const CACHE_SECONDS = 300;
 /**
  * Namespace for the shared response cache. Keys are built from the effective inputs only, under a
  * synthetic origin, so responses cached by earlier versions (keyed by the raw request URL, or under
- * v5 and before, whose bodies predate the current output rules) are never looked up again.
+ * v6 and before, whose bodies predate the current output rules) are never looked up again. v7
+ * isolates this producer from the previous one, whose source, retention bounds and last writes
+ * aren't verified, and whose search keys didn't separate credentialed results (CD-14).
  */
-const CACHE_ORIGIN = "https://response-cache.relay.internal/v6";
+const CACHE_ORIGIN = "https://response-cache.relay.internal/v7";
 /** Largest cached response body Relay reads back; a larger one is treated as a miss. */
 const MAX_CACHED_RESPONSE_BYTES = 4 * 1024 * 1024;
 /** Set on every response Relay stores; a cached response without it is never served. */
@@ -66,14 +68,15 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, newInvo
     if ("error" in norm) return json(await inspect(url.searchParams.get("domain") ?? "", fetch, new Date(), { fallback04, invocation: inv }), 200, { "cache-control": "no-store" });
     const key = cacheKey(url, "inspect", { domain: norm.host, fallback: fallback04 ? "0.4" : "" });
     return cached("inspect", key, inv, ctx, async () => {
-      const { report, cut, timedOut } = await inspectWithRouting(norm.host, fetch, new Date(), { fallback04, invocation: inv });
+      const { report, cut, timedOut, failed } = await inspectWithRouting(norm.host, fetch, new Date(), { fallback04, invocation: inv });
       const coverage = inv.coverage();
       const complete = coverage.complete && !cut;
       // A discovery document that hit its own timeout (the first one, an alternate version, or the
       // UCP profile) leaves no definitive verdict: the answer is a transient error that keeps the
       // trace, and it is never cached. It isn't one of Relay's limits, so coverage is unchanged.
       const verdict = timedOut ? { verdict: "error" as const, headline: "One of this domain's discovery documents didn't answer in time, so Relay can't give a verdict yet. Try again." } : {};
-      return { body: { ...report, ...verdict, coverage: { ...coverage, complete } }, complete: complete && !timedOut };
+      // A domain Relay couldn't process is answered, but not stored as a finished answer.
+      return { body: { ...report, ...verdict, coverage: { ...coverage, complete } }, complete: complete && !timedOut && !failed };
     });
   }
 

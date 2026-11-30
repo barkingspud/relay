@@ -51,6 +51,23 @@ export const KNOWN_EXTENSIONS: Record<string, string[]> = {
   ucp: ["1"],
 };
 
+/**
+ * The major versions 1.0 defines for an extension name, or null. Names come from upstream
+ * documents, so only the table's own entries count: `constructor` or `__proto__` is just a name.
+ */
+export function knownExtensionVersions(name: string): string[] | null {
+  return Object.hasOwn(KNOWN_EXTENSIONS, name) ? KNOWN_EXTENSIONS[name]! : null;
+}
+
+/** The version of Poppy's `ucp` extension Relay implements (UCP 2; spec 3.3: an entry's `version` is the extension's major version). */
+export const UCP_EXTENSION_VERSION = "1";
+/**
+ * The UCP release Relay implements, ucp.dev 2026-08-25. A profile is used only at this exact
+ * `ucp.version`, and its dev.ucp.* service and capability entries only at this exact version
+ * (UCP Versioning: Capability Versions; Component Versioning and Release Snapshots).
+ */
+export const UCP_VERSION = "2026-08-25";
+
 /** Conversation protocol types: `poppy` from spec 8.1, `ucp` from the UCP extension (UCP 5). */
 export const KNOWN_CONVERSATION_TYPES = ["poppy", "ucp"];
 export const KNOWN_API_TYPES = ["openapi", "mcp"];

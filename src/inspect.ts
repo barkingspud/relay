@@ -5,7 +5,7 @@
 import { Invocation, isCut } from "./limits";
 import { checkDestination, getOnce, normalizeHost, parseJsonObject } from "./net";
 import { describeUrl, describeValue, displayUrl, nameOf, publicUrl, sanitizeText } from "./redact";
-import { compatible, DEVICE_GRANT, IMPLEMENTED, LEGACY, parseVersion, SPEC_URL, SPEC_VERSION } from "./spec";
+import { compatible, DEVICE_GRANT, IMPLEMENTED, LEGACY, parseVersion, SPEC_URL, SPEC_VERSION, UCP_EXTENSION_VERSION, UCP_VERSION } from "./spec";
 import type { Channel, Check, Fetcher, Level, Report, SignIn, Step, UcpInfo } from "./types";
 import { isHttpsUrl, servedDomain, validateDocument } from "./validate";
 
@@ -34,11 +34,17 @@ export interface InspectOptions {
   invocation?: Invocation;
 }
 
-/** Validated data for making further requests, kept apart from the public report. */
+/**
+ * Validated data for making further requests, kept apart from the public report. Set only when
+ * UCP compatibility is established (`ucpVersion` is the release it was checked against); a
+ * profile that is only diagnosed leaves all three empty.
+ */
 export interface Routing {
+  /** A dev.ucp.shopping MCP binding at the supported version that passes the destination policy. */
   mcpEndpoint: string | null;
-  /** From the profile's full capability list, before the public report caps it for display. */
+  /** A compatible catalog search declaration, from the profile's full capability list, before the public report caps it for display. */
   catalogSearch: boolean;
+  ucpVersion: string | null;
 }
 
 export const CATALOG_SEARCH = "dev.ucp.shopping.catalog.search";
@@ -52,20 +58,62 @@ export async function inspect(input: string, fetcher: Fetcher = fetch, now: Date
   return (await inspectWithRouting(input, fetcher, now, opts)).report;
 }
 
+export interface Inspected {
+  report: Report;
+  routing: Routing;
+  /** One of this invocation's own limits cut the inspection short. */
+  cut: boolean;
+  /** One of the domain's documents hit its own timeout. */
+  timedOut: boolean;
+  /** Relay couldn't process something in this domain's documents. The report is a fixed error, never cached or reused. */
+  failed: boolean;
+}
+
 /**
  * Inspect a domain. `base` is the raw fetcher: every request goes through the invocation's
  * destination policy, budget, and deadline. The report is sanitized before it is returned;
  * `routing` holds the validated endpoint a caller may use next.
+ *
+ * This is the domain boundary: an unexpected failure while processing one domain's documents
+ * becomes a structured error for that domain alone, with a fixed headline (never the exception's
+ * text), so aggregate jobs keep their other domains. When this invocation's own budget or deadline
+ * had already run out, it is reported as cut short, not as a failure of the domain.
  */
-export async function inspectWithRouting(
-  input: string,
-  base: Fetcher = fetch,
-  now: Date = new Date(),
-  opts: InspectOptions = {},
-): Promise<{ report: Report; routing: Routing; cut: boolean; timedOut: boolean }> {
+export async function inspectWithRouting(input: string, base: Fetcher = fetch, now: Date = new Date(), opts: InspectOptions = {}): Promise<Inspected> {
   const inv = opts.invocation ?? new Invocation();
+  try {
+    return { ...(await inspectDomain(input, base, now, { ...opts, invocation: inv })), failed: false };
+  } catch {
+    const norm = normalizeHost(input);
+    const host = "error" in norm ? null : norm.host;
+    const cut = inv.stoppedBy !== null || inv.expired();
+    const report: Report = {
+      input: host ?? "",
+      host,
+      inspectedAt: now.toISOString(),
+      spec: { version: SPEC_VERSION, url: SPEC_URL },
+      verdict: "error",
+      headline: cut ? "Relay's limits for this request ran out before it finished inspecting this domain." : "Relay couldn't process this domain's discovery documents, so it has no verdict for it.",
+      declaredVersion: null,
+      chosenVersion: null,
+      organization: null,
+      signIn: null,
+      channels: [],
+      signedOut: [],
+      steps: [],
+      counts: { pass: 0, fail: 0, warn: 0, info: 0 },
+      fallback: false,
+      signedOutOnly: false,
+      ucp: null,
+    };
+    return { report, routing: { mcpEndpoint: null, catalogSearch: false, ucpVersion: null }, cut, timedOut: false, failed: true };
+  }
+}
+
+async function inspectDomain(input: string, base: Fetcher, now: Date, opts: InspectOptions & { invocation: Invocation }): Promise<Omit<Inspected, "failed">> {
+  const inv = opts.invocation;
   const fetcher = inv.fetcher(base);
-  const routing: Routing = { mcpEndpoint: null, catalogSearch: false };
+  const routing: Routing = { mcpEndpoint: null, catalogSearch: false, ucpVersion: null };
   const report: Report = {
     input: "",
     host: null,
@@ -283,19 +331,21 @@ export async function inspectWithRouting(
     ? skipIssuer(report, auth)
     : await findIssuer(fetcher, inv, report, orgDomain, auth, extensions, agentEntries);
 
-  // Step 6: UCP profile, when the Company says it speaks UCP.
-  let ucpCapabilities: string[] = [];
-  if ("ucp" in extensions || agentEntries.some((p) => p.type === "ucp")) {
-    report.ucp = await checkUcp(fetcher, inv, report, orgDomain, extensions, agentEntries, signIn, authMethods);
-    routing.mcpEndpoint = report.ucp?.mcpEndpoint ?? null;
-    ucpCapabilities = report.ucp?.capabilities ?? [];
-    // The full list, not the display projection (which keeps the first 100).
-    routing.catalogSearch = ucpCapabilities.includes(CATALOG_SEARCH);
+  // Step 6: UCP profile, when the Company says it speaks UCP. The profile is always shown as a
+  // diagnostic; routing is set only when compatibility is established.
+  let signedOutCapabilities: string[] = [];
+  if (Object.hasOwn(extensions, "ucp") || agentEntries.some((p) => p.type === "ucp")) {
+    const ucp = await checkUcp(fetcher, inv, report, orgDomain, extensions, agentEntries, signIn, authMethods);
+    report.ucp = ucp?.info ?? null;
+    if (ucp) {
+      Object.assign(routing, ucp.routing);
+      signedOutCapabilities = ucp.compatibleCapabilities;
+    }
   }
 
   if (advisory) for (const s of report.steps.slice(2)) markAdvisory(s);
   report.signIn = signIn;
-  report.signedOut = signedOutSummary(report.channels, ucpCapabilities);
+  report.signedOut = signedOutSummary(report.channels, signedOutCapabilities);
 
   const allFails = report.steps.filter((s) => !s.advisory).flatMap((s) => s.checks.filter((c) => c.level === "fail"));
   const realFails = allFails.filter((c) => !SIGN_IN_ONLY.has(c.id));
@@ -499,7 +549,7 @@ async function checkUcp(
   agentEntries: Json[],
   signIn: SignIn,
   authMethods: string[] | null,
-): Promise<UcpInfo | null> {
+): Promise<{ info: UcpInfo; routing: Routing; compatibleCapabilities: string[] } | null> {
   const step = new StepBuilder("Read the UCP profile");
   report.steps.push(step.step);
   const profileUrl = `https://${domain}/.well-known/ucp`;
@@ -535,13 +585,45 @@ async function checkUcp(
             /* ignore */
           }
   }
-  const shopping = Array.isArray(services["dev.ucp.shopping"]) ? services["dev.ucp.shopping"].filter(isObj) : [];
-  // The MCP endpoint is chosen from the profile, so it must pass the destination policy before Relay uses it.
+  // Compatibility for execution (RELAY-007), judged apart from what the profile shows:
+  // - the Poppy `ucp` extension is declared at the version Relay implements (spec 3.3: unsupported versions are ignored);
+  // - the profile is for the UCP release Relay implements, exactly (UCP Versioning: Version Selection);
+  // - dev.ucp.* entries count only at that same version; others are treated as not present (UCP Component Versioning).
+  const extensionOk = Array.isArray(extensions.ucp) && extensions.ucp.some((e) => isObj(e) && e.version === UCP_EXTENSION_VERSION);
+  if (Object.hasOwn(extensions, "ucp") && !extensionOk)
+    step.add("ucp.ext.version", "warn", `The \`ucp\` extension isn't listed at version ${UCP_EXTENSION_VERSION}, the one Relay implements, so Relay doesn't use this profile for catalog search.`, "3.3");
+  const profileOk = ucp.version === UCP_VERSION && isObj(ucp.services);
+  if (ucp.version !== UCP_VERSION)
+    step.add("ucp.version", "warn", `The profile is for UCP ${describeValue(ucp.version ?? null)}. Relay implements UCP ${UCP_VERSION} only (it doesn't follow supported_versions to another profile), so it doesn't search this catalog.`, "UCP 3");
+  else if (!isObj(ucp.services)) step.add("ucp.services.type", "warn", "`services` must map service names to their transport bindings.", "UCP 3");
+  const atVersion = (entries: unknown) => Array.isArray(entries) && entries.some((e) => isObj(e) && e.version === UCP_VERSION);
+  const capabilityTable = isObj(ucp.capabilities) ? ucp.capabilities : {};
+  const compatibleCapabilities = extensionOk && profileOk ? capabilities.filter((c) => Object.hasOwn(capabilityTable, c) && atVersion(capabilityTable[c])) : [];
+  const catalogDeclared = Object.hasOwn(capabilityTable, CATALOG_SEARCH);
+  const catalogOk = compatibleCapabilities.includes(CATALOG_SEARCH);
+
+  const shoppingEntries = Object.hasOwn(services, "dev.ucp.shopping") ? services["dev.ucp.shopping"] : undefined;
+  const shopping = Array.isArray(shoppingEntries) ? shoppingEntries.filter(isObj) : [];
+  // The first binding that is MCP, at the supported version, HTTPS, and allowed by the destination
+  // policy, which the endpoint must pass before Relay uses it (and again on every use).
   const mcpBindings = shopping.filter((b) => b.transport === "mcp" && isHttpsUrl(b.endpoint));
-  const mcpBinding = mcpBindings.find((b) => checkDestination(b.endpoint as string).ok);
-  const shoppingMcp = mcpBinding ? (mcpBinding.endpoint as string) : null;
-  if (mcpBindings.length && !mcpBinding)
+  const compatibleBindings = mcpBindings.filter((b) => b.version === UCP_VERSION);
+  const mcpBinding = compatibleBindings.find((b) => checkDestination(b.endpoint as string).ok);
+  const shoppingMcp = mcpBinding && extensionOk && profileOk ? (mcpBinding.endpoint as string) : null;
+  if (mcpBindings.length && !compatibleBindings.length)
+    step.add("ucp.mcp.version", "warn", `The shopping service's MCP binding${mcpBindings.length === 1 ? " isn't" : "s aren't"} declared at UCP ${UCP_VERSION}, so Relay doesn't use ${mcpBindings.length === 1 ? "it" : "them"}.`, "UCP 3");
+  if (compatibleBindings.length && !mcpBinding)
     step.add("ucp.mcp.blocked", "warn", "The catalog's MCP endpoint points somewhere Relay doesn't connect to (an IP address, a port, credentials in the URL, or a local name).", "UCP 2");
+  if (catalogDeclared) {
+    const missing = [
+      !extensionOk && `the \`ucp\` extension at version ${UCP_EXTENSION_VERSION}`,
+      !profileOk && `a profile for UCP ${UCP_VERSION}`,
+      !atVersion(capabilityTable[CATALOG_SEARCH]) && `${CATALOG_SEARCH} declared at ${UCP_VERSION}`,
+      !mcpBinding && `a dev.ucp.shopping MCP binding at ${UCP_VERSION} that Relay may connect to`,
+    ].filter((m): m is string => !!m);
+    if (missing.length) step.add("ucp.catalog.unsupported", "warn", `Catalog search is advertised, but Relay won't run it without ${missing.join(", ")}.`, "UCP 3");
+    else step.add("ucp.catalog.ok", "pass", `Catalog search is compatible: \`ucp\` extension ${UCP_EXTENSION_VERSION}, UCP ${UCP_VERSION}, and an MCP binding of the shopping service at the same version.`, "UCP 3");
+  }
   if (serviceLines.length) step.add("ucp.services", "info", `Services: ${serviceLines.join("; ")}.`, "UCP 3");
   const elsewhere = [...hosts].filter((h) => h.toLowerCase() !== domain);
   if (elsewhere.length)
@@ -551,7 +633,7 @@ async function checkUcp(
   if (agentEntries.some((p) => p.type === "ucp") && !capabilities.includes("dev.ucp.common.ask"))
     step.add("ucp.ask", "fail", "A `ucp` conversation entry requires the profile to offer `dev.ucp.common.ask`.", "UCP 5");
   else if (agentEntries.some((p) => p.type === "ucp")) step.add("ucp.ask.ok", "pass", "The profile offers UCP Ask, so the `ucp` conversation entry is reachable.", "UCP 5");
-  if (!("ucp" in extensions)) step.add("ucp.ext", "fail", "The `ucp` extension isn't listed in `extensions`.", "UCP 2");
+  if (!Object.hasOwn(extensions, "ucp")) step.add("ucp.ext", "fail", "The `ucp` extension isn't listed in `extensions`.", "UCP 2");
 
   // A Company offering both Poppy sign-in and UCP identity linking makes them one (UCP 4).
   if (signIn.issuer && !signIn.disabled && capabilities.includes("dev.ucp.common.identity_linking")) {
@@ -559,7 +641,11 @@ async function checkUcp(
     if (!(authMethods ?? []).includes("private_key_jwt"))
       step.add("ucp.pkjwt", "fail", "With Poppy sign-in and UCP identity linking, the issuer must list `private_key_jwt` in `token_endpoint_auth_methods_supported`.", "UCP 4");
   }
-  return { profileUrl, version: isStr(ucp.version) ? ucp.version : null, capabilities, mcpEndpoint: shoppingMcp };
+  return {
+    info: { profileUrl, version: isStr(ucp.version) ? ucp.version : null, capabilities, mcpEndpoint: shoppingMcp },
+    routing: { mcpEndpoint: shoppingMcp, catalogSearch: catalogOk, ucpVersion: shoppingMcp || catalogOk ? UCP_VERSION : null },
+    compatibleCapabilities,
+  };
 }
 
 const UCP_SIGNED_OUT: Record<string, string> = {
@@ -577,7 +663,8 @@ function signedOutSummary(channels: Channel[], ucpCapabilities: string[]): strin
     if (c.kind === "conversation" && c.known && c.type === "poppy" && !c.note) out.push(`Talk to the Company Agent${c.description ? `: ${c.description}` : ""}`);
     if (c.kind === "api" && c.known) out.push(`Call the ${c.type === "mcp" ? "MCP server" : "OpenAPI API"}${c.description ? `: ${c.description}` : ""}`);
   }
-  for (const cap of ucpCapabilities) if (UCP_SIGNED_OUT[cap]) out.push(UCP_SIGNED_OUT[cap]);
+  // Capability names come from the profile: only the table's own entries are looked up.
+  for (const cap of ucpCapabilities) if (Object.hasOwn(UCP_SIGNED_OUT, cap)) out.push(UCP_SIGNED_OUT[cap]!);
   return out;
 }
 

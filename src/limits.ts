@@ -254,8 +254,12 @@ export interface ReadSignals {
  * A declared Content-Length over the cap is refused before reading; the count itself never trusts it.
  * On refusal or a stop signal the stream is cancelled (without waiting for the cancellation), and no
  * partial text is returned. A bare signal is treated as the invocation deadline.
+ *
+ * `done`, when given, is called with the text read so far after each chunk. When it returns true
+ * the reader stops there and cancels the rest of the stream (without waiting for the cancellation):
+ * a stream whose answer is complete isn't read to its end. The byte cap and signals apply until then.
  */
-export async function readBounded(res: Response, maxBytes: number, signals?: AbortSignal | ReadSignals): Promise<BodyResult> {
+export async function readBounded(res: Response, maxBytes: number, signals?: AbortSignal | ReadSignals, done?: (textSoFar: string) => boolean): Promise<BodyResult> {
   const { upstream, deadline } = signals instanceof AbortSignal ? { upstream: undefined, deadline: signals } : (signals ?? {});
   const tooLarge = () => new LimitError("too-large", `The response is larger than ${formatBytes(maxBytes)}, so Relay stopped reading it.`);
   const stopped = () =>
@@ -295,6 +299,10 @@ export async function readBounded(res: Response, maxBytes: number, signals?: Abo
       }
       bytes += chunk.byteLength;
       text += decoder.decode(chunk, { stream: true });
+      if (done?.(text)) {
+        reader.cancel().catch(() => {});
+        return { ok: true, text, bytes };
+      }
     }
     text += decoder.decode();
     return { ok: true, text, bytes };

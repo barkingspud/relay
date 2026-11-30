@@ -8,13 +8,14 @@ import { inspectWithRouting, type Routing } from "./inspect";
 import { cancelBody, type Coverage, Invocation, isCut, mapLimit, MAX_JSON_DEPTH, outcomeOf, parseBoundedJson, readBounded, STORE_CONCURRENCY } from "./limits";
 import { checkDestination, fetchErrorText, normalizeHost, USER_AGENT } from "./net";
 import { boundedJson, displayUrl, EMBEDDED_TOO_DEEP, EMBEDDED_TOO_LONG, hasRecognizableSecret, headerView, isShareableUrl, looksSecret, MAX_EMBEDDED_CHARS, MAX_SHOWN_BODY, nameOf, publicUrl, sanitizeText, sliceUnits, wellFormed } from "./redact";
+import { UCP_VERSION } from "./spec";
 import type { Fetcher, HttpExchange, Report } from "./types";
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => !!v && typeof v === "object" && !Array.isArray(v);
 const isStr = (v: unknown): v is string => typeof v === "string";
 
-export const UCP_VERSION = "2026-08-25";
+export { UCP_VERSION };
 
 /**
  * Relay's UCP platform profile. A business offers the intersection of its capabilities and the
@@ -217,15 +218,19 @@ interface DiscoveryRecord {
   discovery: StoreResult["discovery"];
   /** Validated at discovery and checked again by the destination policy on every use. */
   mcpEndpoint: string | null;
-  /** Catalog search offered, decided from the profile's full capability list. */
+  /** Catalog search offered at a compatible version, decided from the profile's full capability list. */
   catalogSearch: boolean;
+  /** The UCP release the routing was found compatible with; catalog search runs only when it is the one Relay implements. */
+  ucpVersion: string | null;
 }
 
 /**
- * v5: records are rebuilt field by field on read, and an endpoint is kept only in its canonical
- * form. v4 (which could hold a non-canonical endpoint) and earlier records are never read.
+ * v6: records are rebuilt field by field on read, an endpoint is kept only in its canonical form,
+ * and a record carries the UCP version its routing was checked against. v5 and earlier records
+ * (written by a previous producer, or before UCP compatibility was checked) are never read, so
+ * they can't route a store, make it eligible, or be carried into a new entry (CD-14, RELAY-007).
  */
-const DISCOVERY_NAMESPACE = "discovery:v5";
+const DISCOVERY_NAMESPACE = "discovery:v6";
 /** Largest cached JSON entry (discovery records, Discogs answers) Relay reads back. */
 const MAX_CACHED_JSON_BYTES = 256 * 1024;
 
@@ -267,18 +272,18 @@ export async function searchStores(
   const discover = async (domain: string): Promise<Discovered> => {
     const hit = known[domain];
     if (hit) return { record: hit, cached: true, cut: false, timedOut: false };
-    const { report, routing, cut, timedOut } = await inspectWithRouting(domain, base, now, { fallback04: true, signedOutOnly: true, invocation: inv });
+    const { report, routing, cut, timedOut, failed } = await inspectWithRouting(domain, base, now, { fallback04: true, signedOutOnly: true, invocation: inv });
     const record = toRecord(report, routing);
-    // Only complete answers with shareable routing are kept: an error, a discovery cut short by a
-    // limit or by a store's own timeout, or an endpoint that may carry something sensitive is
-    // rediscovered next time.
-    if (report.verdict !== "error" && !cut && !timedOut && (record.mcpEndpoint === null || isShareableUrl(record.mcpEndpoint))) {
+    // Only complete answers with shareable routing are kept: an error, a discovery Relay couldn't
+    // process, one cut short by a limit or by a store's own timeout, or an endpoint that may carry
+    // something sensitive is rediscovered next time.
+    if (report.verdict !== "error" && !failed && !cut && !timedOut && (record.mcpEndpoint === null || isShareableUrl(record.mcpEndpoint))) {
       known[domain] = record;
       fresh = true;
     }
     return { record, cached: false, cut, timedOut };
   };
-  const perStore = await mapLimit(stores, STORE_CONCURRENCY, (d) => searchOne(d, query, fetcher, opts.profileUrl, discover, inv));
+  const perStore = await mapLimit(stores, STORE_CONCURRENCY, (d) => containStore(d, inv, () => searchOne(d, query, fetcher, opts.profileUrl, discover, inv)));
   if (fresh && inv.cacheOp()) await inv.within(putJson(discoveryKey, known, 3600, { live: () => !inv.expired() }));
   const listings = perStore.flatMap((r) => r.listings);
   // Exact title phrase first, then pressing hints matched, then in stock, then cheapest. This orders records, not stores.
@@ -321,7 +326,34 @@ function toRecord(report: Report, routing: Routing): DiscoveryRecord {
     },
     mcpEndpoint: routing.mcpEndpoint,
     catalogSearch: routing.catalogSearch,
+    ucpVersion: routing.ucpVersion,
   };
+}
+
+/**
+ * The store boundary: one store's search either returns its own result, or, on an unexpected
+ * failure, a structured error for that store alone with a fixed note (never the exception's text),
+ * so the other stores keep their listings. When this invocation's own budget or deadline had
+ * already run out, the store is reported as not searched (incomplete), not as failed.
+ */
+export async function containStore(domain: string, inv: Invocation, work: () => Promise<{ store: StoreResult; listings: Listing[] }>): Promise<{ store: StoreResult; listings: Listing[] }> {
+  try {
+    return await work();
+  } catch {
+    const limited = inv.stoppedBy !== null || inv.expired();
+    const store: StoreResult = {
+      store: domain,
+      storeName: null,
+      discovery: { verdict: "error", headline: "Relay couldn't process this store's responses.", declaredVersion: null, chosenVersion: null, fallback: false, signedOutOnly: false },
+      endpoint: null,
+      status: limited ? "incomplete" : "error",
+      note: limited ? limitNote(inv) : "Relay couldn't process this store's responses, so it has no listings from it.",
+      exchanges: [],
+      found: 0,
+      capped: false,
+    };
+    return { store, listings: [] };
+  }
 }
 
 interface Discovered {
@@ -351,13 +383,16 @@ const safeTextOrNull = (v: unknown, max: number): v is string | null => v === nu
 function readRecord(host: string, v: unknown): DiscoveryRecord | null {
   if (!isObj(v) || v.host !== host || !isObj(v.discovery)) return null;
   const { verdict, headline, declaredVersion, chosenVersion, fallback, signedOutOnly } = v.discovery;
-  const { storeName, mcpEndpoint, catalogSearch } = v;
+  const { storeName, mcpEndpoint, catalogSearch, ucpVersion } = v;
   if (!isVerdict(verdict) || !safeText(headline, 1001) || !safeTextOrNull(declaredVersion, 41)) return null;
+  // Routing is kept only with the compatibility it was checked against: Relay's own UCP release.
+  if (!(ucpVersion === null || ucpVersion === UCP_VERSION)) return null;
+  if ((mcpEndpoint !== null || catalogSearch === true) && ucpVersion !== UCP_VERSION) return null;
   if (!(chosenVersion === null || (isStr(chosenVersion) && /^\d{1,3}\.\d{1,3}$/.test(chosenVersion)))) return null;
   if (typeof fallback !== "boolean" || typeof signedOutOnly !== "boolean" || typeof catalogSearch !== "boolean") return null;
   if (!safeTextOrNull(storeName, 201)) return null;
   if (!(mcpEndpoint === null || (isStr(mcpEndpoint) && isShareableUrl(mcpEndpoint)))) return null;
-  return { host, storeName, discovery: { verdict, headline, declaredVersion, chosenVersion, fallback, signedOutOnly }, mcpEndpoint, catalogSearch };
+  return { host, storeName, discovery: { verdict, headline, declaredVersion, chosenVersion, fallback, signedOutOnly }, mcpEndpoint, catalogSearch, ucpVersion };
 }
 
 async function searchOne(
@@ -405,9 +440,11 @@ async function searchOne(
     store.note = record.discovery.headline;
     return { store, listings: [] };
   }
-  if (!endpoint || !record.catalogSearch) {
+  // The execution gate, fresh or cached: a compatible catalog declaration and MCP binding at
+  // Relay's UCP release, and an endpoint that passes the destination policy now.
+  if (!endpoint || !record.catalogSearch || record.ucpVersion !== UCP_VERSION) {
     store.status = "no-ucp";
-    store.note = "The store doesn't offer UCP catalog search over MCP.";
+    store.note = "The store doesn't offer UCP catalog search over MCP in a form Relay can use (the ucp extension v1, UCP 2026-08-25, and an MCP binding Relay may connect to). Inspect the store to see why.";
     return { store, listings: [] };
   }
 
@@ -419,11 +456,11 @@ async function searchOne(
   if (query.maxPriceMinor != null) catalog.filters = { price: { max: query.maxPriceMinor } };
   const body = {
     jsonrpc: "2.0",
-    id: 1,
+    id: RPC_ID,
     method: "tools/call",
     params: { name: "search_catalog", arguments: { meta: { "ucp-agent": { profile: profileUrl } }, catalog } },
   };
-  const { exchange, json } = await postJsonRpc(fetcher, endpoint, body, profileUrl, inv);
+  const { exchange, json, failure } = await postJsonRpc(fetcher, endpoint, body, profileUrl, inv);
   store.exchanges.push(exchange);
   if (isCut(exchange.outcome)) {
     store.status = "incomplete";
@@ -435,7 +472,13 @@ async function searchOne(
     store.note = exchange.outcome === "timeout" ? "The store's catalog search didn't answer in time." : (exchange.error ?? "The catalog search failed.");
     return { store, listings: [] };
   }
-  const result = extractResult(json);
+  if (failure) {
+    store.status = "error";
+    store.note = failure;
+    return { store, listings: [] };
+  }
+  // Transport, JSON-RPC envelope, MCP tool status, then the catalog response, before any listing is made.
+  const result = extractResult(json, RPC_ID);
   if (!result.ok) {
     store.status = "error";
     store.note = result.error;
@@ -454,13 +497,21 @@ function limitNote(inv: Invocation): string {
     : `Not searched: Relay's budget of ${inv.limit} outbound operations for this request ran out first.`;
 }
 
+/** The id of Relay's one JSON-RPC request per store; a response must carry exactly this id (MCP 2025-06-18, Basic: Responses). */
+const RPC_ID = 1;
+
+/**
+ * POST one JSON-RPC request. A redirect or any non-2xx status is a failure whatever the body says
+ * (its body isn't read). A 2xx body is read up to the MCP cap: JSON as one object, or an SSE stream
+ * read event by event until the matching response arrives, after which the rest is cancelled.
+ */
 async function postJsonRpc(
   fetcher: Fetcher,
   url: string,
-  body: unknown,
+  body: { id: number },
   profileUrl: string,
   inv: Invocation,
-): Promise<{ exchange: HttpExchange; json: unknown }> {
+): Promise<{ exchange: HttpExchange; json: unknown; failure?: string }> {
   const started = Date.now();
   const exchange: HttpExchange = { method: "POST", url: publicUrl(url), status: null, headers: {}, ms: 0, requestBody: sanitizeText(JSON.stringify(body, null, 2), 4000) };
   const timeoutMs = inv.timeoutMs(TIMEOUT_MS);
@@ -481,12 +532,21 @@ async function postJsonRpc(
     exchange.status = res.status;
     const ct = res.headers.get("content-type") ?? "";
     if (ct) exchange.headers["content-type"] = headerView("content-type", ct);
-    if (res.status >= 300 && res.status < 400) {
+    // Redirects aren't followed (the Worker returns the 3xx itself; status 0 is an opaque redirect elsewhere).
+    if ((res.status >= 300 && res.status < 400) || res.status === 0 || res.redirected) {
       cancelBody(res.body);
       exchange.ms = Date.now() - started;
-      return { exchange, json: { httpStatus: res.status } };
+      return { exchange, json: null, failure: `The store's catalog search answered with a redirect (HTTP ${res.status}), which Relay doesn't follow.` };
     }
-    const read = await readBounded(res, MAX_MCP_BYTES, { upstream: signal, deadline: inv.signal });
+    // An unsuccessful status is a failure whatever its body looks like, so the body isn't read.
+    if (!res.ok) {
+      cancelBody(res.body);
+      exchange.ms = Date.now() - started;
+      exchange.body = `[not shown: HTTP ${res.status} response body]`;
+      return { exchange, json: null, failure: `The store's catalog search answered HTTP ${res.status}.` };
+    }
+    const sse = /^\s*text\/event-stream\s*(;|$)/i.test(ct) ? new SseReader(body.id) : null;
+    const read = await readBounded(res, MAX_MCP_BYTES, { upstream: signal, deadline: inv.signal }, sse ? (text) => sse.feed(text) : undefined);
     exchange.ms = Date.now() - started;
     if (!read.ok) {
       exchange.error = read.error.message;
@@ -494,12 +554,16 @@ async function postJsonRpc(
       if (read.error.kind === "deadline") inv.curtail("deadline");
       return { exchange, json: null };
     }
-    const json = parseRpcBody(read.text, ct);
+    const json = sse ? sse.finish(read.text) : parseRpcBody(read.text, ct, body.id);
     // Built from the depth-checked value by `traceView`, which checks every upstream value it keeps
     // before Relay's own summaries are added, then formatted up to a fixed size. It isn't passed
     // through `redactValue` afterwards: that would treat Relay's summaries as upstream text.
-    exchange.body = json ? boundedJson(traceView(json), MAX_SHOWN_BODY) : "[not shown: the body isn't JSON-RPC]";
-    return { exchange, json: json ?? { httpStatus: res.status } };
+    if (json === null) {
+      exchange.body = sse ? "[not shown: the event stream had no JSON-RPC response to Relay's request]" : "[not shown: the body isn't JSON-RPC]";
+      return { exchange, json: null, failure: sse ? "The store's event stream ended without a JSON-RPC response matching Relay's request." : "No JSON-RPC response." };
+    }
+    exchange.body = boundedJson(traceView(json), MAX_SHOWN_BODY);
+    return { exchange, json };
   } catch (err) {
     exchange.ms = Date.now() - started;
     exchange.error = fetchErrorText(err, timeoutMs);
@@ -610,48 +674,161 @@ function withOmitted(out: Json, from: Json, known: string[]): Json {
   return out;
 }
 
-/** JSON, or the last `data:` event of a Streamable HTTP SSE response. */
-export function parseRpcBody(text: string, contentType: string): unknown {
-  if (/event-stream/i.test(contentType) || /^\s*(event|data):/m.test(text)) {
-    const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
-    for (let i = datas.length - 1; i >= 0; i--) {
-      const parsed = parseBoundedJson(datas[i]!);
-      if (parsed.ok) return parsed.value;
+/**
+ * Reads a Streamable HTTP SSE response event by event (HTML Living Standard, server-sent events:
+ * lines end in CRLF, LF or CR; a blank line ends an event; `data` lines join with LF; one leading
+ * space after the colon is dropped; comments and other fields are ignored). Only `message` events
+ * (the default type) are considered, and of those only the JSON-RPC response to Relay's request:
+ * notifications, server requests and responses to other ids are skipped (MCP 2025-06-18,
+ * Transports: the server MAY send requests and notifications before the response). `feed` is
+ * given all the text read so far and handles only what's new; it returns true once the matching
+ * response is complete, so the caller can stop reading. An event still open when the stream ends
+ * is discarded.
+ */
+class SseReader {
+  private pos = 0;
+  private data: string[] = [];
+  private type = "";
+  private found: unknown = null;
+  constructor(private readonly id: number) {}
+
+  feed(text: string, final = false): boolean {
+    if (this.found !== null) return true;
+    const eol = /\r\n|\r|\n/g;
+    eol.lastIndex = this.pos;
+    for (let m = eol.exec(text); m; m = eol.exec(text)) {
+      // A CR as the last character may be the first half of a CRLF split across chunks.
+      if (m[0] === "\r" && m.index + 1 === text.length && !final) break;
+      const line = text.slice(this.pos, m.index);
+      this.pos = m.index + m[0].length;
+      if (this.line(line)) return true;
     }
-    return null;
+    return false;
   }
+
+  /** The matching response, once all of `text` has been read. */
+  finish(text: string): unknown {
+    this.feed(text, true);
+    return this.found;
+  }
+
+  private line(line: string): boolean {
+    if (line === "") return this.dispatch();
+    if (line.startsWith(":")) return false;
+    const colon = line.indexOf(":");
+    const field = colon < 0 ? line : line.slice(0, colon);
+    let value = colon < 0 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "data") this.data.push(value);
+    else if (field === "event") this.type = value;
+    return false;
+  }
+
+  private dispatch(): boolean {
+    const data = this.data;
+    const type = this.type;
+    this.data = [];
+    this.type = "";
+    if (!data.length || (type !== "" && type !== "message")) return false;
+    const parsed = parseBoundedJson(data.join("\n"));
+    if (parsed.ok && isRpcResponseTo(parsed.value, this.id)) {
+      this.found = parsed.value;
+      return true;
+    }
+    return false;
+  }
+}
+
+/** A JSON-RPC response (not a request or notification) carrying Relay's request id. Its envelope is validated later. */
+const isRpcResponseTo = (v: unknown, id: number): v is Json => isObj(v) && !("method" in v) && v.id === id && ("result" in v || "error" in v);
+
+/**
+ * The response to request `id` in a body: one JSON value, or, from an SSE stream (labelled as one,
+ * or a JSON-labelled body that is really an event stream), the first matching JSON-RPC response.
+ */
+export function parseRpcBody(text: string, contentType: string, id: number = RPC_ID): unknown {
+  const fromStream = () => new SseReader(id).finish(text);
+  if (/event-stream/i.test(contentType)) return fromStream();
   const parsed = parseBoundedJson(text);
-  return parsed.ok ? parsed.value : null;
+  if (parsed.ok) return parsed.value;
+  return /^\s*(event|data|id|retry)?:/m.test(text) ? fromStream() : null;
 }
 
-export function extractResult(json: unknown): { ok: true; data: Json } | { ok: false; error: string } {
-  if (!isObj(json)) return { ok: false, error: "No JSON-RPC response." };
-  // Upstream error text isn't passed through: only a numeric code.
-  if (isObj(json.error)) return { ok: false, error: `The store answered with JSON-RPC error${typeof json.error.code === "number" ? ` ${json.error.code}` : ""}.` };
-  if (typeof json.httpStatus === "number") return { ok: false, error: `HTTP ${json.httpStatus} without a JSON-RPC body.` };
+type Extracted = { ok: true; data: Json } | { ok: false; error: string };
+
+/**
+ * The catalog response from a JSON-RPC response, or why there isn't one. In order: a JSON-RPC 2.0
+ * envelope for request `id` with exactly one of `result` and `error` (MCP 2025-06-18, Basic:
+ * Responses); no JSON-RPC error; the MCP tool status (`isError: true` is a tool execution error,
+ * whatever else the result holds; MCP 2025-06-18, Tools: Error Handling); then the catalog in
+ * `structuredContent`, or as JSON in a text content block; then the catalog response itself
+ * (`checkCatalog`). Only Relay-written text and short codes are returned, never upstream messages.
+ */
+export function extractResult(json: unknown, id: number = RPC_ID): Extracted {
+  const fail = (error: string): Extracted => ({ ok: false, error });
+  if (!isObj(json)) return fail("No JSON-RPC response.");
+  if (json.jsonrpc !== "2.0") return fail("The store's answer isn't a JSON-RPC 2.0 response.");
+  if (json.id !== id) return fail("The store's answer isn't the response to Relay's request (its JSON-RPC id doesn't match).");
+  const hasResult = "result" in json;
+  const hasError = "error" in json;
+  if (hasResult && hasError) return fail("The store's JSON-RPC response has both a result and an error.");
+  // Upstream error text isn't passed through: only an integer code.
+  if (hasError) return fail(`The store answered with JSON-RPC error${isObj(json.error) && Number.isSafeInteger(json.error.code) ? ` ${json.error.code}` : ""}.`);
   const result = json.result;
-  if (!isObj(result)) return { ok: false, error: "The response has no result." };
-  if (isObj(result.structuredContent)) return checkUcpStatus(result.structuredContent);
+  if (!isObj(result)) return fail("The response has no result.");
+  if ("isError" in result && typeof result.isError !== "boolean") return fail("The result's isError flag isn't true or false.");
+  // A tool execution error is a failure whatever else the result holds. Its short UCP error codes, if any, are kept for the note.
+  if (result.isError === true) {
+    const codes = toolErrorCodes(result);
+    return fail(codes.length ? `UCP error: ${codes.join(", ")}` : "The store's catalog tool reported an error.");
+  }
+  if ("structuredContent" in result) return isObj(result.structuredContent) ? checkCatalog(result.structuredContent) : fail("The result's structured content isn't a JSON object.");
   if (Array.isArray(result.content))
-    for (const c of result.content)
-      if (isObj(c) && c.type === "text" && isStr(c.text))
-        {
-          const parsed = parseBoundedJson(c.text);
-          if (parsed.ok && isObj(parsed.value)) return checkUcpStatus(parsed.value);
-          if (!parsed.ok && result.isError === true) return { ok: false, error: "The store's catalog tool reported an error." };
-        }
-  return { ok: false, error: "The result has no catalog content." };
+    for (const c of result.content.slice(0, 20))
+      if (isObj(c) && c.type === "text" && isStr(c.text)) {
+        const parsed = parseBoundedJson(c.text);
+        if (parsed.ok && isObj(parsed.value)) return checkCatalog(parsed.value);
+      }
+  return fail("The result has no catalog content.");
 }
 
-function checkUcpStatus(data: Json): { ok: true; data: Json } | { ok: false; error: string } {
+/** Short machine codes from a UCP error's messages, never their content. */
+function ucpErrorCodes(data: Json): string[] {
+  return Array.isArray(data.messages) ? data.messages.filter(isObj).map((m) => m.code).filter((c): c is string => publicToken(c)).slice(0, 5) : [];
+}
+
+/** The UCP error codes a tool error carries, from its structured content or a JSON text block; used only for the note. */
+function toolErrorCodes(result: Json): string[] {
+  const from = (v: unknown) => (isObj(v) && isObj(v.ucp) && v.ucp.status === "error" ? ucpErrorCodes(v) : []);
+  const structured = from(result.structuredContent);
+  if (structured.length) return structured;
+  if (Array.isArray(result.content))
+    for (const c of result.content.slice(0, 20))
+      if (isObj(c) && c.type === "text" && isStr(c.text) && /^\s*\{/.test(c.text) && c.text.length <= MAX_EMBEDDED_CHARS) {
+        const parsed = parseBoundedJson(c.text, MCP_TEXT_DEPTH);
+        const codes = parsed.ok ? from(parsed.value) : [];
+        if (codes.length) return codes;
+      }
+  return [];
+}
+
+/**
+ * A UCP catalog search response Relay can use (ucp.dev 2026-08-25, Catalog MCP binding: Search
+ * Response; Error Response). A UCP error is reported by its short codes; otherwise the response
+ * must carry its UCP metadata for the release Relay negotiates (a business MUST include the
+ * negotiated version in every response) and a `products` array. An empty array is a valid
+ * zero-result search; a missing or malformed one is a failure, not an empty result.
+ */
+function checkCatalog(data: Json): Extracted {
   const ucp = isObj(data.ucp) ? data.ucp : null;
-  if (ucp?.status === "error") {
+  if (!ucp) return { ok: false, error: "The catalog response has no UCP metadata." };
+  if (ucp.status === "error") {
     // Only short machine codes are shown, never free-form message content.
-    const codes = Array.isArray(data.messages)
-      ? data.messages.filter(isObj).map((m) => m.code).filter((c): c is string => publicToken(c)).slice(0, 5)
-      : [];
+    const codes = ucpErrorCodes(data);
     return { ok: false, error: `UCP error${codes.length ? `: ${codes.join(", ")}` : ""}` };
   }
+  if (ucp.version !== UCP_VERSION) return { ok: false, error: `The catalog response isn't for UCP ${UCP_VERSION}, the version Relay asked for.` };
+  if (!Array.isArray(data.products)) return { ok: false, error: "The catalog response has no list of products." };
   return { ok: true, data };
 }
 
