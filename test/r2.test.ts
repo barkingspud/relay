@@ -5,9 +5,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cacheKey, createHandler } from "../src/index";
 import { inspect, inspectWithRouting } from "../src/inspect";
-import { Invocation } from "../src/limits";
+import { Invocation, readBounded } from "../src/limits";
 import { runSample } from "../src/sample";
-import { containStore, extractResult, parseRpcBody, searchStores } from "../src/search";
+import { containStore, extractResult, parseRpcBody, searchStores, SseReader } from "../src/search";
 import type { Fetcher } from "../src/types";
 import { validateDocument } from "../src/validate";
 import { fakeNet, fixture, PLATFORM_ROUTES, type Route } from "./helpers";
@@ -807,5 +807,217 @@ describe("RELAY-010: malformed upstream input stays inside its store or domain",
       expect(o.text).not.toMatch(/file\.ts|TypeError/);
     }
     for (const p of cache.puts) expect(p.body).not.toContain(MARKER);
+  });
+});
+
+// ======================================================================
+// R2.1a — targeted completion patch
+// ======================================================================
+
+describe("R2.1a MCP-05: one response-envelope contract for JSON and SSE", () => {
+  const contradictory = { jsonrpc: "2.0", id: 1, method: "tools/call", result: { structuredContent: catalog() } };
+
+  it("rejects a request/response envelope on the direct JSON path", async () => {
+    expect(extractResult(contradictory, 1)).toMatchObject({ ok: false });
+    expect(extractResult({ jsonrpc: "2.0", id: 1, method: "x", error: { code: -1, message: "m" } }, 1)).toMatchObject({ ok: false });
+    const r = await searchOnce(fakeNet(routes({ mcp: json(contradictory) })));
+    expect(r.stores[0]!.status).toBe("error");
+    expect(r.listings).toEqual([]);
+  });
+
+  it("rejects the same envelope on the SSE path, and both transports still accept a valid response", async () => {
+    const sseBody = `event: message\ndata: ${json(contradictory)}\n\n`;
+    const r = await searchOnce(fakeNet(routes({ mcp: { body: sseBody, headers: { "content-type": "text/event-stream" } } })));
+    expect(r.stores[0]!.status).toBe("error");
+    expect(r.listings).toEqual([]);
+    expect(extractResult(parseRpcBody(sseBody, "text/event-stream", 1), 1)).toMatchObject({ ok: false });
+    // A server request that only shares the id (no result or error) is skipped, not taken as the response.
+    const withRequest = `event: message\ndata: ${json({ jsonrpc: "2.0", id: 1, method: "sampling/createMessage", params: {} })}\n\nevent: message\ndata: ${json(rpc({ structuredContent: catalog() }))}\n\n`;
+    const ok = await searchOnce(fakeNet(routes({ mcp: { body: withRequest, headers: { "content-type": "text/event-stream" } } })));
+    expect(ok.stores[0]!.status).toBe("ok");
+    expect(ok.listings.length).toBe(4);
+    const plain = await searchOnce(fakeNet(routes()));
+    expect(plain.stores[0]!.status).toBe("ok");
+  });
+});
+
+describe("R2.1a MCP-10/MCP-11: incremental SSE termination", () => {
+  const event = json(rpc({ structuredContent: catalog() }));
+  /** A stream that sends `chunks` and then stays open; records whether it was cancelled. */
+  const openStream = (chunks: string[]) => {
+    const state = { cancelled: false };
+    const enc = new TextEncoder();
+    let i = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (i < chunks.length) return void c.enqueue(enc.encode(chunks[i++]!));
+        return new Promise<void>(() => {});
+      },
+      cancel() {
+        state.cancelled = true;
+      },
+    });
+    return { state, res: () => new Response(body, { headers: { "content-type": "text/event-stream" } }) };
+  };
+  const searchWith = async (chunks: string[]) => {
+    const net = fakeNet(routes());
+    const s = openStream(chunks);
+    const f: Fetcher = async (url, init) => (url === MCP ? s.res() : net(url, init));
+    const r = await searchStores("Aja", [STORE], { fetcher: f, profileUrl: PROFILE, invocation: new Invocation({ upstreamTimeoutMs: 1500 }) });
+    await new Promise((res) => setTimeout(res, 5));
+    return { r, cancelled: s.state.cancelled };
+  };
+
+  for (const [name, eol] of [["LF", "\n"], ["CRLF", "\r\n"], ["CR", "\r"]] as const)
+    it(`dispatches a complete ${name} event at once, even when its terminator ends the chunk`, async () => {
+      const { r, cancelled } = await searchWith([`event: message${eol}data: ${event}${eol}${eol}`]);
+      expect(r.stores[0]!.status).toBe("ok");
+      expect(r.stores[0]!.exchanges[0]!.outcome).toBeUndefined();
+      expect(r.listings.length).toBe(4);
+      expect(cancelled).toBe(true);
+    });
+
+  it("consumes the LF of a CRLF split across chunks without making an extra blank line", () => {
+    // Split where JSON allows whitespace, so the event's two data lines join into valid JSON.
+    const cut = event.indexOf(',"result"') + 1;
+    const [a, b] = [event.slice(0, cut), event.slice(cut)];
+    const reader = new SseReader(1);
+    // A multiline event whose CRLF is split: a duplicate line boundary would end the event early.
+    for (const chunk of ["event: message\r", "\n", `data: ${a}\r`, "\n", `data: ${b}\r`, "\n\r", "\n"]) if (reader.feed(chunk)) break;
+    expect(reader.result()).toMatchObject({ jsonrpc: "2.0", id: 1 });
+    const strict = new SseReader(1);
+    expect(strict.feed(`data: ${a}\r`)).toBe(false);
+    expect(strict.feed("\n")).toBe(false);
+    expect(strict.result()).toBeNull();
+  });
+
+  it("examines each character once however finely the input is fragmented", () => {
+    const text = `: comment\r\nevent: message\ndata: ${"x".repeat(20000)}\n\ndata: ${event}\r\r`;
+    const reader = new SseReader(1);
+    let done = false;
+    for (let i = 0; i < text.length && !done; i++) done = reader.feed(text[i]!);
+    expect(done).toBe(true);
+    expect(reader.result()).toMatchObject({ id: 1 });
+    // Linear: the characters examined equal the characters fed, with no rescanning of unfinished lines.
+    expect(reader.examined).toBe(text.length);
+    const whole = new SseReader(1);
+    whole.feed(text);
+    expect(whole.examined).toBeLessThanOrEqual(text.length);
+  });
+
+  it("gives the reader only the new text of each chunk", async () => {
+    const parts = ["data: a", "bc\n", "\n", "data: d\n\n"];
+    const seen: string[] = [];
+    const s = openStream(parts);
+    const read = await readBounded(s.res(), 1024, undefined, (chunk) => (seen.push(chunk), seen.length === parts.length));
+    expect(read.ok).toBe(true);
+    expect(seen).toEqual(parts);
+    expect(seen.join("").length).toBe(parts.join("").length);
+  });
+
+  it("keeps the byte, depth, timeout, deadline and cancellation limits on fragmented streams", async () => {
+    const big = await searchWith(Array.from({ length: 40 }, () => `data: ${"y".repeat(60000)}\n`));
+    expect(big.r.stores[0]!.exchanges[0]!.outcome).toBe("too-large");
+    expect(big.cancelled).toBe(true);
+    const deep = await searchWith([`data: ${"[".repeat(100)}${"]".repeat(100)}\r\r`, `data: ${event}\r\r`]);
+    expect(deep.r.stores[0]!.status).toBe("ok");
+    const stalled = await searchWith([`data: {"jsonrpc":"2.0","method":"notifications/progress"}\r`, "\r"]);
+    expect(stalled.r.stores[0]!.exchanges[0]!.outcome).toBe("timeout");
+    const net = fakeNet(routes());
+    const s = openStream([": hello\r"]);
+    const d = await searchStores("Aja", [STORE], { fetcher: async (url, init) => (url === MCP ? s.res() : net(url, init)), profileUrl: PROFILE, invocation: new Invocation({ deadlineMs: 300 }) });
+    expect(d.stores[0]!.status).toBe("incomplete");
+    expect(d.coverage.stoppedBy).toBe("deadline");
+  });
+});
+
+describe("R2.1a UCP-09: the signed-out summary uses the catalog execution decision", () => {
+  const withBinding = (bindings: unknown) => {
+    const p = ucpProfile();
+    p.ucp.services["dev.ucp.shopping"] = bindings;
+    return p;
+  };
+
+  it("doesn't present catalog search when no eligible MCP binding exists", async () => {
+    for (const b of [[{ version: UCP_V, transport: "mcp", endpoint: "https://127.0.0.1/mcp" }], [{ version: UCP_V, transport: "embedded" }], []]) {
+      const report = await inspect(STORE, fakeNet(routes({ profile: withBinding(b) })), new Date(), { fallback04: true });
+      expect(report.signedOut).not.toContain("Search the catalog (UCP)");
+      expect(report.ucp!.capabilities).toContain("dev.ucp.shopping.catalog.search");
+      expect(report.ucp!.mcpEndpoint).toBeNull();
+      // Other compatible capabilities are still described.
+      expect(report.signedOut).toContain("Look up products (UCP)");
+      expect(report.steps.flatMap((s) => s.checks).some((c) => c.id === "ucp.catalog.unsupported")).toBe(true);
+    }
+  });
+
+  it("presents compatible, eligible catalog search", async () => {
+    const report = await inspect(STORE, fakeNet(routes()), new Date(), { fallback04: true });
+    expect(report.signedOut).toContain("Search the catalog (UCP)");
+  });
+});
+
+describe("R2.1a MAL-08: deadline exhaustion is recorded at the containment boundaries", () => {
+  const expired = async (opts: ConstructorParameters<typeof Invocation>[0] = {}) => {
+    const inv = new Invocation({ deadlineMs: 1, ...opts });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(inv.expired()).toBe(true);
+    return inv;
+  };
+  const boom = async (): Promise<never> => {
+    throw new Error("internal");
+  };
+
+  it("records deadline at the store boundary, and keeps an earlier budget reason", async () => {
+    const inv = await expired();
+    expect(inv.stoppedBy).toBeNull();
+    const r = await containStore(STORE, inv, boom);
+    expect(r.store.status).toBe("incomplete");
+    expect(inv.stoppedBy).toBe("deadline");
+    expect(inv.coverage()).toMatchObject({ complete: false, stoppedBy: "deadline" });
+    const budget = new Invocation({ limit: 0 });
+    expect(budget.reserve("fetch")).not.toBeNull();
+    await containStore(STORE, budget, boom);
+    expect(budget.stoppedBy).toBe("budget");
+  });
+
+  it("records deadline at the domain boundary", async () => {
+    class FaultAfterExpiry extends Invocation {
+      fetcher(): Fetcher {
+        throw new Error("internal");
+      }
+    }
+    const inv = new FaultAfterExpiry({ deadlineMs: 1 });
+    await new Promise((r) => setTimeout(r, 10));
+    const got = await inspectWithRouting(STORE, fakeNet(routes()), new Date(), { invocation: inv });
+    expect(got).toMatchObject({ failed: true, cut: true });
+    expect(inv.stoppedBy).toBe("deadline");
+  });
+
+  it("keeps the response incomplete and uncached through the Worker, and healthy results intact", async () => {
+    const cache = installCache();
+    class FaultOnDiscovery extends Invocation {
+      private calls = 0;
+      fetcher(base: Fetcher): Fetcher {
+        // The search pipeline's own fetcher is the first; each store's discovery asks for another.
+        if (++this.calls > 1 && this.expired()) throw new Error("internal");
+        return super.fetcher(base);
+      }
+    }
+    const slow: Fetcher = async (url, init) => (await new Promise((r) => setTimeout(r, 0)), fakeNet(routes())(url, init));
+    vi.stubGlobal("fetch", slow);
+    const r = await get(`/api/search?q=Aja&stores=${STORE}`, {}, () => {
+      const inv = new FaultOnDiscovery({ deadlineMs: 1 });
+      const t = Date.now();
+      while (Date.now() - t < 5) {
+        /* let the deadline pass before the work starts */
+      }
+      return inv;
+    });
+    expect(r.body.coverage).toMatchObject({ complete: false, stoppedBy: "deadline" });
+    expect(r.res.headers.get("cache-control")).toBe("no-store");
+    expect(cache.puts.some((p) => p.key.includes("response-cache"))).toBe(false);
+    // A healthy run is unaffected.
+    const ok = await searchOnce(fakeNet(routes()));
+    expect(ok.stores[0]!.status).toBe("ok");
   });
 });

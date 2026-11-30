@@ -86,7 +86,9 @@ export async function inspectWithRouting(input: string, base: Fetcher = fetch, n
   } catch {
     const norm = normalizeHost(input);
     const host = "error" in norm ? null : norm.host;
-    const cut = inv.stoppedBy !== null || inv.expired();
+    // Expiry first noticed here is recorded as the deadline; a reason already recorded is kept.
+    if (inv.expired()) inv.curtail("deadline");
+    const cut = inv.stoppedBy !== null;
     const report: Report = {
       input: host ?? "",
       host,
@@ -598,9 +600,8 @@ async function checkUcp(
   else if (!isObj(ucp.services)) step.add("ucp.services.type", "warn", "`services` must map service names to their transport bindings.", "UCP 3");
   const atVersion = (entries: unknown) => Array.isArray(entries) && entries.some((e) => isObj(e) && e.version === UCP_VERSION);
   const capabilityTable = isObj(ucp.capabilities) ? ucp.capabilities : {};
-  const compatibleCapabilities = extensionOk && profileOk ? capabilities.filter((c) => Object.hasOwn(capabilityTable, c) && atVersion(capabilityTable[c])) : [];
+  const versionCompatible = extensionOk && profileOk ? capabilities.filter((c) => Object.hasOwn(capabilityTable, c) && atVersion(capabilityTable[c])) : [];
   const catalogDeclared = Object.hasOwn(capabilityTable, CATALOG_SEARCH);
-  const catalogOk = compatibleCapabilities.includes(CATALOG_SEARCH);
 
   const shoppingEntries = Object.hasOwn(services, "dev.ucp.shopping") ? services["dev.ucp.shopping"] : undefined;
   const shopping = Array.isArray(shoppingEntries) ? shoppingEntries.filter(isObj) : [];
@@ -610,6 +611,11 @@ async function checkUcp(
   const compatibleBindings = mcpBindings.filter((b) => b.version === UCP_VERSION);
   const mcpBinding = compatibleBindings.find((b) => checkDestination(b.endpoint as string).ok);
   const shoppingMcp = mcpBinding && extensionOk && profileOk ? (mcpBinding.endpoint as string) : null;
+  // One catalog execution decision, used for routing and for the signed-out summary alike: a
+  // compatible declaration and an eligible MCP binding. Other capabilities are summarized by
+  // version compatibility; every advertised name stays in the diagnostic capability list.
+  const catalogEligible = versionCompatible.includes(CATALOG_SEARCH) && shoppingMcp !== null;
+  const compatibleCapabilities = versionCompatible.filter((c) => c !== CATALOG_SEARCH || catalogEligible);
   if (mcpBindings.length && !compatibleBindings.length)
     step.add("ucp.mcp.version", "warn", `The shopping service's MCP binding${mcpBindings.length === 1 ? " isn't" : "s aren't"} declared at UCP ${UCP_VERSION}, so Relay doesn't use ${mcpBindings.length === 1 ? "it" : "them"}.`, "UCP 3");
   if (compatibleBindings.length && !mcpBinding)
@@ -643,7 +649,7 @@ async function checkUcp(
   }
   return {
     info: { profileUrl, version: isStr(ucp.version) ? ucp.version : null, capabilities, mcpEndpoint: shoppingMcp },
-    routing: { mcpEndpoint: shoppingMcp, catalogSearch: catalogOk, ucpVersion: shoppingMcp || catalogOk ? UCP_VERSION : null },
+    routing: { mcpEndpoint: shoppingMcp, catalogSearch: catalogEligible, ucpVersion: shoppingMcp ? UCP_VERSION : null },
     compatibleCapabilities,
   };
 }

@@ -255,11 +255,12 @@ export interface ReadSignals {
  * On refusal or a stop signal the stream is cancelled (without waiting for the cancellation), and no
  * partial text is returned. A bare signal is treated as the invocation deadline.
  *
- * `done`, when given, is called with the text read so far after each chunk. When it returns true
- * the reader stops there and cancels the rest of the stream (without waiting for the cancellation):
- * a stream whose answer is complete isn't read to its end. The byte cap and signals apply until then.
+ * `done`, when given, is called with each chunk's newly decoded text only (never the text so far, so
+ * an incremental consumer does work in proportion to what arrives). When it returns true the reader
+ * stops there and cancels the rest of the stream (without waiting for the cancellation): a stream
+ * whose answer is complete isn't read to its end. The byte cap and signals apply until then.
  */
-export async function readBounded(res: Response, maxBytes: number, signals?: AbortSignal | ReadSignals, done?: (textSoFar: string) => boolean): Promise<BodyResult> {
+export async function readBounded(res: Response, maxBytes: number, signals?: AbortSignal | ReadSignals, done?: (chunk: string) => boolean): Promise<BodyResult> {
   const { upstream, deadline } = signals instanceof AbortSignal ? { upstream: undefined, deadline: signals } : (signals ?? {});
   const tooLarge = () => new LimitError("too-large", `The response is larger than ${formatBytes(maxBytes)}, so Relay stopped reading it.`);
   const stopped = () =>
@@ -298,13 +299,16 @@ export async function readBounded(res: Response, maxBytes: number, signals?: Abo
         return { ok: false, error: tooLarge() };
       }
       bytes += chunk.byteLength;
-      text += decoder.decode(chunk, { stream: true });
-      if (done?.(text)) {
+      const decoded = decoder.decode(chunk, { stream: true });
+      text += decoded;
+      if (decoded && done?.(decoded)) {
         reader.cancel().catch(() => {});
         return { ok: true, text, bytes };
       }
     }
-    text += decoder.decode();
+    const tail = decoder.decode();
+    text += tail;
+    if (tail) done?.(tail);
     return { ok: true, text, bytes };
   } catch {
     reader.cancel().catch(() => {});

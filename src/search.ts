@@ -340,7 +340,9 @@ export async function containStore(domain: string, inv: Invocation, work: () => 
   try {
     return await work();
   } catch {
-    const limited = inv.stoppedBy !== null || inv.expired();
+    // Expiry first noticed here is recorded as the deadline; a reason already recorded is kept.
+    if (inv.expired()) inv.curtail("deadline");
+    const limited = inv.stoppedBy !== null;
     const store: StoreResult = {
       store: domain,
       storeName: null,
@@ -546,7 +548,7 @@ async function postJsonRpc(
       return { exchange, json: null, failure: `The store's catalog search answered HTTP ${res.status}.` };
     }
     const sse = /^\s*text\/event-stream\s*(;|$)/i.test(ct) ? new SseReader(body.id) : null;
-    const read = await readBounded(res, MAX_MCP_BYTES, { upstream: signal, deadline: inv.signal }, sse ? (text) => sse.feed(text) : undefined);
+    const read = await readBounded(res, MAX_MCP_BYTES, { upstream: signal, deadline: inv.signal }, sse ? (chunk) => sse.feed(chunk) : undefined);
     exchange.ms = Date.now() - started;
     if (!read.ok) {
       exchange.error = read.error.message;
@@ -554,7 +556,8 @@ async function postJsonRpc(
       if (read.error.kind === "deadline") inv.curtail("deadline");
       return { exchange, json: null };
     }
-    const json = sse ? sse.finish(read.text) : parseRpcBody(read.text, ct, body.id);
+    // The streamed reader has already seen every chunk; a JSON body is parsed whole.
+    const json = sse ? sse.result() : parseRpcBody(read.text, ct, body.id);
     // Built from the depth-checked value by `traceView`, which checks every upstream value it keeps
     // before Relay's own summaries are added, then formatted up to a fixed size. It isn't passed
     // through `redactValue` afterwards: that would treat Relay's summaries as upstream text.
@@ -680,35 +683,58 @@ function withOmitted(out: Json, from: Json, known: string[]): Json {
  * space after the colon is dropped; comments and other fields are ignored). Only `message` events
  * (the default type) are considered, and of those only the JSON-RPC response to Relay's request:
  * notifications, server requests and responses to other ids are skipped (MCP 2025-06-18,
- * Transports: the server MAY send requests and notifications before the response). `feed` is
- * given all the text read so far and handles only what's new; it returns true once the matching
- * response is complete, so the caller can stop reading. An event still open when the stream ends
+ * Transports: the server MAY send requests and notifications before the response).
+ *
+ * Incremental and single-pass: `feed` takes each chunk's new text only, examines each character
+ * once, and keeps an unfinished line as a buffer that is never rescanned. A line ends at LF, CRLF
+ * or CR; a CR ends its line at once, even as a chunk's last character, and an LF right after it
+ * (in the same chunk or the next) is consumed without making another line. A completed event is
+ * dispatched immediately, and `feed` returns true as soon as the matching response is complete,
+ * so the caller can stop reading and cancel the stream. An event still open when the stream ends
  * is discarded.
  */
-class SseReader {
-  private pos = 0;
+export class SseReader {
+  private partial = "";
+  private afterCr = false;
   private data: string[] = [];
   private type = "";
   private found: unknown = null;
+  /** Characters examined so far (each input character once): makes the single pass checkable. */
+  examined = 0;
   constructor(private readonly id: number) {}
 
-  feed(text: string, final = false): boolean {
+  feed(chunk: string): boolean {
     if (this.found !== null) return true;
-    const eol = /\r\n|\r|\n/g;
-    eol.lastIndex = this.pos;
-    for (let m = eol.exec(text); m; m = eol.exec(text)) {
-      // A CR as the last character may be the first half of a CRLF split across chunks.
-      if (m[0] === "\r" && m.index + 1 === text.length && !final) break;
-      const line = text.slice(this.pos, m.index);
-      this.pos = m.index + m[0].length;
+    let start = 0;
+    for (let i = 0; i < chunk.length; i++) {
+      this.examined++;
+      const c = chunk.charCodeAt(i);
+      if (c === 10 && this.afterCr) {
+        // The LF of a CRLF whose CR already ended the line.
+        this.afterCr = false;
+        start = i + 1;
+        continue;
+      }
+      this.afterCr = false;
+      if (c !== 10 && c !== 13) continue;
+      const line = this.partial + chunk.slice(start, i);
+      this.partial = "";
+      start = i + 1;
+      if (c === 13) this.afterCr = true;
       if (this.line(line)) return true;
     }
+    if (start < chunk.length) this.partial += chunk.slice(start);
     return false;
   }
 
-  /** The matching response, once all of `text` has been read. */
+  /** The matching response read so far, or null. */
+  result(): unknown {
+    return this.found;
+  }
+
+  /** The matching response in a whole body. */
   finish(text: string): unknown {
-    this.feed(text, true);
+    this.feed(text);
     return this.found;
   }
 
@@ -731,7 +757,7 @@ class SseReader {
     this.type = "";
     if (!data.length || (type !== "" && type !== "message")) return false;
     const parsed = parseBoundedJson(data.join("\n"));
-    if (parsed.ok && isRpcResponseTo(parsed.value, this.id)) {
+    if (parsed.ok && isResponseCandidate(parsed.value, this.id)) {
       this.found = parsed.value;
       return true;
     }
@@ -739,8 +765,13 @@ class SseReader {
   }
 }
 
-/** A JSON-RPC response (not a request or notification) carrying Relay's request id. Its envelope is validated later. */
-const isRpcResponseTo = (v: unknown, id: number): v is Json => isObj(v) && !("method" in v) && v.id === id && ("result" in v || "error" in v);
+/**
+ * The message an SSE stream offers as the answer to request `id`: one that carries the id and a
+ * `result` or `error`. A request or notification without either (even one that reuses the id) is
+ * skipped. The envelope itself, including a contradictory one that also has `method`, is judged by
+ * `extractResult`, the same contract as a JSON body.
+ */
+const isResponseCandidate = (v: unknown, id: number): v is Json => isObj(v) && v.id === id && ("result" in v || "error" in v);
 
 /**
  * The response to request `id` in a body: one JSON value, or, from an SSE stream (labelled as one,
@@ -769,6 +800,8 @@ export function extractResult(json: unknown, id: number = RPC_ID): Extracted {
   if (!isObj(json)) return fail("No JSON-RPC response.");
   if (json.jsonrpc !== "2.0") return fail("The store's answer isn't a JSON-RPC 2.0 response.");
   if (json.id !== id) return fail("The store's answer isn't the response to Relay's request (its JSON-RPC id doesn't match).");
+  // A response never names a method: one that does is a contradictory request/response envelope.
+  if ("method" in json) return fail("The store's answer is both a JSON-RPC request and a response.");
   const hasResult = "result" in json;
   const hasError = "error" in json;
   if (hasResult && hasError) return fail("The store's JSON-RPC response has both a result and an error.");
