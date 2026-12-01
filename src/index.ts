@@ -53,7 +53,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, newInvo
     return new Response(PAGE_HTML, {
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy": "default-src 'none'; script-src 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'unsafe-inline'; connect-src 'self' https://cloudflareinsights.com; img-src 'self' data: https:; base-uri 'none'; form-action 'self'",
+        "content-security-policy": "default-src 'none'; script-src 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'unsafe-inline'; font-src https://runoutlabs.ai; connect-src 'self' https://cloudflareinsights.com; img-src 'self' data: https:; base-uri 'none'; form-action 'self'",
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
       },
